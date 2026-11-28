@@ -1,50 +1,113 @@
 # LazyLogger
 
-Self-hosted AI agent that integrates an Obsidian vault with Telegram. Send natural language messages via Telegram and the agent reads/writes markdown files in a synced Obsidian vault using MCP tools.
+A self-hosted Telegram bot that turns whatever you throw at it into a tidy, linked Obsidian vault.
 
-## Architecture
+Send a thought, a voice note, a photo, a file or a link. LazyLogger files it into today's daily note in under a few seconds: tagged, with people and projects linked to their own notes and to-dos added to your task list. Ask it a question and an AI agent answers from your notes. Everything stays in plain Markdown in a vault that Obsidian Sync keeps on all your devices.
+
+## Features
+
+- **Capture anything from Telegram.** Plain text becomes a timestamped bullet in today's note. Voice notes are transcribed with Whisper. Photos are stored and described, including any visible text. Documents are stored and linked. Links are fetched and summarized into their own note.
+- **Connections.** One model call per message extracts tags, people, projects and tasks:
+  - people and projects get hub notes with a `## Mentions` backlink for every day they come up;
+  - tasks land in today's note and in a central `Tasks/Tasks.md`;
+  - tags reuse your existing vocabulary.
+- **Never loses a message.** Every message is saved to a durable queue before anything else happens. Failures are retried; if the AI is unavailable for long, the raw text is still written (tagged `#unprocessed`). Restarts pick up where they left off.
+- **Ask your vault.** Questions go to a LangChain agent with structured search (by person, project, tag, type, date or section) and read access to your notes through MCP.
+- **Predictable writes.** Notes are written by plain Python with targeted, atomic edits. The AI decides *what* to write, never *how*. Existing content and frontmatter are never rewritten wholesale.
+- **Self-hosted.** Two Docker containers on any small VPS, using your own Azure OpenAI deployment.
+
+## What lands in your vault
+
+A few messages to the bot ("Met Sara about Project Atlas, the Q3 budget is down 15%. Remember to send her the deck tomorrow.", a photo of a whiteboard, a link) produce:
+
+```markdown
+---
+type: daily
+date: 2026-11-28
+tags:
+  - daily
+  - project-atlas
+  - budget
+people:
+  - Sara
+projects:
+  - Project Atlas
+---
+# 🌿 Daily Note — 2026-11-28 (Saturday)
+
+## ✍️ Notes
+- [09:41] Met [[Sara]] about [[Project Atlas]]; the Q3 budget is down 15%.
+- [10:15] 📷 Sprint 14 board for [[Project Atlas]].
+  - In progress: roadmap deck (Sara).
+
+## 🔗 Links
+- [11:02] [[20261128-hybrid-retrieval-a1b2c3d4|Hybrid retrieval for PKM]] — Compares BM25, embeddings and hybrid search. — for Atlas research — https://example.com/post
+
+## 📎 Attachments
+- [photo_AQAD.jpg](Attachments/2026/11/20261128-091503-photo_aqad-AQAD.jpg)
+
+## ✅ Tasks
+- [ ] Send Sara the deck tomorrow  (from [[20261128]])
+```
+
+Plus `Entities/People/Sara.md` and `Entities/Projects/Project Atlas.md` (with a `## Mentions` backlink to the day), a link note under `Links/2026/11/`, and the task in `Tasks/Tasks.md`.
+
+## How it works
 
 ```
-┌──────────────┐     ┌──────────────────────────────────────────────┐
-│  Obsidian    │     │  VPS (Docker Compose)                        │
-│  (phone,     │◄───►│                                              │
-│   desktop)   │Sync │  ┌──────────────────────────────────────┐   │
-└──────────────┘     │  │  obsidian-sync                        │   │
-                     │  │  ob sync --continuous                  │   │
-                     │  └──────────┬───────────────────────────┘   │
-                     │             │ shared volume: /vault          │
-                     │  ┌──────────▼───────────────────────────┐   │
-                     │  │  agent                                │   │
-                     │  │  - LangChain + Azure OpenAI           │   │
-                     │  │  - MCP tools (stdio subprocess)       │   │
-                     │  │  - Telegram bot (polling)             │   │
-                     │  └──────────┬───────────────────────────┘   │
-                     └─────────────┼────────────────────────────────┘
-                                   │ HTTPS
-                     ┌─────────────▼─────────┐
-                     │  Telegram              │
-                     └───────────────────────┘
+┌──────────────┐        ┌─────────────────────── VPS (Docker Compose) ───────────────────────┐
+│  Obsidian    │  Sync  │  obsidian-sync ── ob sync --continuous ──┐                           │
+│ (phone, PC)  │◄──────►│                                           │ shared volume /vault      │
+└──────────────┘        │  agent                                    ▼                           │
+                        │   Telegram handler ─► capture queue ─► worker ─► pipeline             │
+┌──────────────┐ HTTPS  │   (auth, enqueue, 👀)   (SQLite,       │        ├─ captures:        │
+│  Telegram    │◄──────►│                          agent-data)    │        │   1 model call +   │
+└──────────────┘        │                                         │        │   Python writes ──►│ vault
+                        │                                         │        └─ questions:        │
+                        │                                         │            LangChain agent  │
+                        │                                         │            + MCP tools ────►│ vault
+                        └─────────────────────────────────────────┴───────────────────────────────┘
 ```
 
 **Two Docker services:**
-- **obsidian-sync** — runs `obsidian-headless` for continuous vault sync
-- **agent** — Python app with LangChain agent, MCP tools (as stdio subprocess), and Telegram bot
+- **obsidian-sync** runs [`obsidian-headless`](https://www.npmjs.com/package/obsidian-headless) to keep the vault in a Docker volume continuously synced with Obsidian Sync.
+- **agent** is the Python app:
+  - the Telegram bot, using long polling;
+  - the capture queue and worker;
+  - the LangChain agent;
+  - the Obsidian MCP server ([`@mauricio.wolff/mcp-obsidian`](https://www.npmjs.com/package/@mauricio.wolff/mcp-obsidian)), run as a local stdio subprocess with one long-lived session;
+  - a health endpoint on `:8080`.
+
+**Message flow.** The Telegram handler only checks authorization, stores the raw message in the queue and reacts 👀. A single worker then processes messages in order:
+
+| Message | What happens | Model calls |
+|---|---|---|
+| Plain statement | Bullet in `## ✍️ Notes`, frontmatter tags/people/projects, entity mentions, tasks | 1 |
+| Question / request (ends with `?`, starts with `ask:`/`q:`, or with *what*, *find*, *add*, *create*, …) | Answered by the agent, which can search, read and edit notes | agent |
+| Link | Fetched with Crawl4AI and summarized by a call **without tools** (page text is untrusted). One link note per URL; re-sharing updates it | 1 per URL |
+| Photo | Stored under `Attachments/YYYY/MM/`, then described and tagged in a single multimodal call | 1 |
+| Document | Stored under `Attachments/YYYY/MM/` and linked | 0 |
+| Voice / audio | Transcribed with Whisper, then handled as text | +1 |
+
+When a message is stored, the bot reacts ✍ and replies with what it saved. Failed messages are retried after 10 s, 1 min and 5 min. Model output that can't be used falls back to storing your words verbatim.
 
 ## Prerequisites
 
 - Docker + Docker Compose (or Podman)
 - An [Obsidian Sync](https://obsidian.md/sync) subscription
-- An Azure OpenAI deployment (gpt-5.6-terra recommended)
+- An Azure OpenAI resource with:
+  - a chat deployment that supports the Responses API, tool calling, structured JSON output and image input;
+  - a Whisper deployment for voice notes.
 - A Telegram bot token (from [@BotFather](https://t.me/BotFather))
 
-Tested with gpt-5.6-terra, via the Azure OpenAI **v1** API.
+Tested with `gpt-6-luna` (a reasoning deployment) via the Azure OpenAI **v1** API; earlier releases also ran on `gpt-5.6-terra`.
 
 ## Quick Start
 
 ### 1. Clone and configure
 
 ```bash
-git clone <repo-url> && cd LazyLogger
+git clone https://github.com/EmanueleMeazzo/LazyLogger.git && cd LazyLogger
 cp .env.example .env
 ```
 
@@ -55,7 +118,7 @@ Edit `.env` with your credentials (see [Configuration](#configuration) below).
 1. Open Telegram and start a chat with [@BotFather](https://t.me/BotFather)
 2. Send `/newbot` and follow the prompts to choose a name and username
 3. BotFather will reply with a **bot token** — copy it into your `.env` as `TELEGRAM_BOT_TOKEN`
-4. (Optional) Send `/setprivacy` → select your bot → **Disable** if you want the bot to see all messages in groups
+4. Put your Telegram username in `TELEGRAM_AUTHORIZED_USERS` for now (see step 6 for switching to your numeric ID)
 
 > For a detailed walkthrough, see the [Telegram Bot API docs](https://core.telegram.org/bots/tutorial).
 
@@ -89,54 +152,31 @@ docker compose up -d --build
 
 ### 5. Verify
 
-Check the logs to make sure both services are healthy:
-
 ```bash
-# All services
-docker compose ps
-
-# Follow agent logs
-docker compose logs -f agent
-
-# Follow sync logs
-docker compose logs -f obsidian-sync
+docker compose ps                     # both services Up (healthy)
+docker compose logs -f agent          # "Tools loaded", "Capture queue ready", "is running"
+docker compose logs -f obsidian-sync  # reaches "Fully synced"
 ```
 
-Then send `/start` to your bot on Telegram. Try: "Create a note for today: hello world!"
+Then send `/start` to your bot, followed by something to remember, e.g. "Bought a new espresso grinder". It should react 👀, then ✍, and reply with what it saved.
 
-### 6. Updating / Deploying to the VPS
+### 6. Lock it to your user ID (recommended)
 
-Code changes are deployed by pushing to the repo, then pulling and rebuilding
-on the VPS over SSH. From your machine, push the commit:
+Usernames can be changed and then claimed by someone else. Send `/status` to the bot, copy **Your Telegram user ID** into `TELEGRAM_AUTHORIZED_USER_IDS`, and restart (`docker compose up -d`). Once IDs are set, usernames are ignored.
 
-```bash
-git push origin main
-```
+### 7. Updating / deploying
 
-Then on the VPS:
+Push your changes, then on the server:
 
 ```bash
-ssh <user>@<vps-host>
-cd ~/LazyLogger
-git pull                       # fetch the new commit(s)
-docker compose up -d --build   # rebuild changed images + recreate changed services
+cd LazyLogger
+git pull --ff-only
+docker compose up -d --build   # rebuilds changed images, recreates changed services
 ```
 
-`docker compose up -d --build` is the whole deploy: it rebuilds any image whose
-`Dockerfile`/context changed (e.g. `obsidian-sync` when `entrypoint.sh` changes),
-recreates services whose `docker-compose.yml` config changed, and leaves the rest
-running. Your `.env` and the `vault-data` / `obsidian-config` volumes are untouched.
+Your `.env` and the `vault-data` / `obsidian-config` / `agent-data` volumes are untouched. Messages that arrive during the restart wait in Telegram and are picked up when the bot comes back; any message being processed at shutdown resumes from the queue.
 
-Verify the rollout:
-
-```bash
-docker compose ps                       # both services Up (healthy)
-docker compose logs -f obsidian-sync    # should reach "Fully synced", no error loop
-docker compose logs -f agent            # agent started and tools loaded
-```
-
-To confirm `obsidian-sync` shuts down gracefully (releases its sync session
-instead of being SIGKILLed):
+To confirm `obsidian-sync` shuts down gracefully (releases its sync session instead of being SIGKILLed):
 
 ```bash
 docker compose stop obsidian-sync
@@ -150,49 +190,88 @@ docker compose up -d obsidian-sync
 |---------|-------------|
 | `/start` | Welcome message |
 | `/today` | Show or create today's daily note |
-| `/search <query>` | Search the vault |
+| `/search <query>` | Search the vault (structured filters are used when the query implies them) |
 | `/read <path>` | Read a specific note |
-| `/status` | Show agent health and loaded tools |
+| `/status` | Loaded tools, capture-queue counts and your Telegram user ID |
 | `/help` | List commands |
 
-Any other text message is treated as a natural language instruction.
-Voice notes and audio files are transcribed with Azure OpenAI Whisper and then processed as natural language.
-Document attachments (for example PDF and office files) are saved into the vault under `Attachments/YYYY/MM/` and linked from today's daily note in an `## Attachments` section.
-Photo messages are also saved into the vault under `Attachments/YYYY/MM/`, parsed by the multimodal model, and summarized into today's daily note (with the photo link under `## Attachments`).
-
-Default natural-language behavior:
-- Messages containing one or more URLs are automatically parsed via Crawl4AI and stored as dedicated link notes with backlinks in today's note.
-- Messages that are not direct questions/requests are stored as memory entries in today's daily note.
-- Transcribed audio is prefixed with `[Transcribed audio]` before normal routing.
+Anything that isn't a command is handled as described in [How it works](#how-it-works). To force a lookup instead of a capture, end the message with `?` or start it with `ask:` (e.g. `ask: my notes on Atlas`).
 
 ## Configuration
 
-All configuration is via environment variables (`.env` file). See `.env.example` for the full list.
+All configuration is via environment variables in `.env`; `.env.example` lists every key with comments.
 
-| Variable | Required | Default | Description |
-|----------|----------|---------|-------------|
-| `AZURE_OPENAI_ENDPOINT` | Yes | — | Azure OpenAI endpoint URL |
-| `AZURE_OPENAI_API_KEY` | Yes | — | Azure OpenAI API key |
-| `AZURE_OPENAI_DEPLOYMENT` | No | `gpt-5.6-terra` | Model deployment name |
-| `AZURE_OPENAI_TRANSCRIPTION_DEPLOYMENT` | No | `whisper-1` | Whisper transcription deployment name used for audio messages |
-| `AZURE_OPENAI_API_VERSION` | No | `2025-04-01-preview` | Applies to audio transcription only; chat and vision use the v1 API |
-| `TELEGRAM_BOT_TOKEN` | Yes | — | Telegram bot token from @BotFather |
-| `TELEGRAM_AUTHORIZED_USER_IDS` | One of these two | — | Comma-separated numeric Telegram user IDs (recommended; `/status` shows yours). When set, usernames are ignored |
-| `TELEGRAM_AUTHORIZED_USERS` | One of these two | — | Comma-separated Telegram usernames (without @). Fallback only: a username can be changed and re-claimed |
-| `LOG_LEVEL` | No | `INFO` | Logging level (`DEBUG` for verbose agent tracing) |
-| `LLM_MAX_TOKENS` | No | `4096` | LLM max output tokens |
-| `CONVERSATION_IDLE_MINUTES` | No | `30` | Idle gap after which a chat starts a new conversation session |
-| `CONVERSATION_MAX_TOKENS` | No | `60000` | Hard ceiling on conversation context; older messages are trimmed |
-| `URL_EXTRACTION_ENABLED` | No | `true` | Enables automatic URL processing in normal chat messages |
-| `URL_EXTRACTOR_BACKEND` | No | `crawl4ai` | URL extraction backend used by the agent |
-| `URL_EXTRACTION_MAX_URLS_PER_MESSAGE` | No | `3` | Maximum number of URLs processed per incoming message |
-| `URL_FETCH_TIMEOUT_SECONDS` | No | `25` | Per-URL extraction timeout |
-| `URL_FETCH_MAX_CHARS` | No | `12000` | Maximum extracted text passed for synopsis generation |
-| `URL_ALLOW_PRIVATE_NETS` | No | `false` | Allow links resolving to private/local IP ranges |
-| `URL_ALLOWED_DOMAINS` | No | empty | Optional comma-separated allowlist; when set, only these domains are processed |
-| `URL_BLOCKED_DOMAINS` | No | empty | Optional comma-separated blocklist for domains |
-| `LINK_NOTES_FOLDER` | No | `Links` | Vault folder root where dedicated captured-link notes are written |
-| `ATTACHMENTS_FOLDER` | No | `Attachments` | Vault folder root where inbound Telegram document attachments are stored |
+**Required**
+
+| Variable | Description |
+|----------|-------------|
+| `AZURE_OPENAI_ENDPOINT` | Azure OpenAI resource endpoint, e.g. `https://<resource>.openai.azure.com/` |
+| `AZURE_OPENAI_API_KEY` | Azure OpenAI API key |
+| `TELEGRAM_BOT_TOKEN` | Telegram bot token from @BotFather |
+| `TELEGRAM_AUTHORIZED_USER_IDS` *or* `TELEGRAM_AUTHORIZED_USERS` | Comma-separated numeric user IDs (recommended; when set, usernames are ignored), or usernames without `@` |
+
+**Models and behaviour**
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `AZURE_OPENAI_DEPLOYMENT` | `gpt-5.6-terra` | Chat deployment name (as named in the Azure portal) |
+| `AZURE_OPENAI_TRANSCRIPTION_DEPLOYMENT` | `whisper-1` | Whisper deployment for voice notes |
+| `AZURE_OPENAI_API_VERSION` | `2025-04-01-preview` | Used only for transcription; everything else uses the v1 API |
+| `COMPOSE_REASONING_EFFORT` | `low` | `reasoning_effort` for the per-capture call; set empty for deployments that reject the parameter |
+| `USER_TIMEZONE` | `UTC` | IANA timezone for daily-note dates and `[HH:MM]` times, e.g. `Europe/Rome` |
+| `LLM_MAX_TOKENS` | `4096` | Max output tokens for agent replies |
+| `CONVERSATION_IDLE_MINUTES` | `30` | Idle gap after which a chat starts a fresh conversation with the agent |
+| `CONVERSATION_MAX_TOKENS` | `60000` | Ceiling on conversation context; older messages are trimmed |
+| `LOG_LEVEL` | `INFO` | `DEBUG` shows every tool call and model response |
+
+**Enrichment (tags, people, projects, tasks)**
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `ENRICHMENT_ENABLED` | `true` | Off: text captures are stored verbatim with no model call (photos are still described) |
+| `ENRICHMENT_MIN_CHARS` | `12` | Shorter messages are stored verbatim without a model call |
+| `TAXONOMY_SCAN_LIMIT` / `TAXONOMY_CACHE_TTL_SECONDS` | `60` / `1800` | How many existing tags are offered for reuse, and how often they are rescanned |
+| `ENTITY_LINKING_ENABLED` | `true` | Create/link `People` and `Projects` hub notes |
+| `ENTITIES_FOLDER` / `ENTITY_CACHE_TTL_SECONDS` | `Entities` / `1800` | Where hub notes live, and how often their names are rescanned |
+| `TASK_EXTRACTION_ENABLED` | `true` | Record to-dos found in captures |
+| `TASKS_MOC_PATH` | `Tasks/Tasks.md` | Central task list (`## Open` section) |
+
+**Links, files and search**
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `URL_EXTRACTION_ENABLED` | `true` | Fetch and summarize links in messages |
+| `URL_EXTRACTION_MAX_URLS_PER_MESSAGE` | `3` | Links processed per message |
+| `URL_FETCH_TIMEOUT_SECONDS` / `URL_FETCH_MAX_CHARS` | `25` / `12000` | Per-link timeout, and how much page text is summarized |
+| `URL_ALLOW_PRIVATE_NETS` | `false` | Allow links that resolve to private/local addresses (SSRF guard) |
+| `URL_ALLOWED_DOMAINS` / `URL_BLOCKED_DOMAINS` | empty | Optional comma-separated domain allowlist / blocklist |
+| `LINK_NOTES_FOLDER` | `Links` | Where link notes are written (`Links/YYYY/MM/`) |
+| `ATTACHMENTS_FOLDER` | `Attachments` | Where photos and files are stored (`Attachments/YYYY/MM/`) |
+| `SMART_SEARCH_MAX_RESULTS` / `SMART_SEARCH_SCAN_LIMIT` | `5` / `5000` | Hits returned per structured search, and the max notes scanned |
+
+**Storage** (normally left as set in `docker-compose.yml`)
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `CAPTURE_QUEUE_DB_PATH` | `/data/captures.sqlite` | Durable capture queue |
+| `CHECKPOINTER_DB_PATH` | `/data/checkpoints.sqlite` | Agent conversation history |
+| `OBSIDIAN_AUTH_TOKEN` | empty | Optional Obsidian auth token passed to `obsidian-sync` (from `ob login`) |
+
+Both databases live on the `agent-data` volume, deliberately outside the synced vault.
+
+## Development
+
+The agent uses [uv](https://docs.astral.sh/uv/) and Python 3.13.
+
+```bash
+cd agent
+uv sync                     # install dependencies
+uv run pytest               # run the test suite
+uv run python -m src.main   # run the bot locally (needs a .env; stop the deployed bot first,
+                            # Telegram allows only one poller per token)
+```
+
+The system prompt for the agent lives in `agent/system_prompt.md`.
 
 ## Project Structure
 
@@ -200,35 +279,50 @@ All configuration is via environment variables (`.env` file). See `.env.example`
 LazyLogger/
 ├── docker-compose.yml
 ├── .env.example
+├── docs/superpowers/specs/   # design documents
 ├── obsidian-sync/
 │   ├── Dockerfile
-│   └── entrypoint.sh
+│   └── entrypoint.sh         # supervised `ob sync`, stale-lock cleanup, graceful stop
 └── agent/
     ├── Dockerfile
     ├── pyproject.toml
-    ├── system_prompt.md
+    ├── system_prompt.md      # agent instructions + daily-note template
     ├── src/
-    │   ├── main.py          # Entry point
+    │   ├── main.py           # Entry point, lifecycle
     │   ├── config.py         # Pydantic settings
-    │   ├── agent.py          # LangChain/LangGraph agent
-    │   ├── telegram_bot.py   # Telegram handlers
-    │   ├── mcp_client.py     # MCP client setup
+    │   ├── telegram_bot.py   # Auth, commands, enqueue-only message handler
+    │   ├── capture_queue.py  # Durable SQLite queue + worker (retries)
+    │   ├── pipeline.py       # Per-message flows: route, compose, write, reply
+    │   ├── compose.py        # The one structured model call per capture / link
+    │   ├── vault.py          # Deterministic, atomic vault writes
+    │   ├── media.py          # Downloads, attachments, transcription
+    │   ├── agent.py          # LangChain agent (questions / explicit requests)
+    │   ├── mcp_client.py     # MCP session, tool allowlist, watchdog
+    │   ├── enrichment.py     # Tag taxonomy, entity catalog + resolution
+    │   ├── link_extractor.py # URL extraction, SSRF guard, link-note paths
+    │   ├── smart_search.py   # Structured vault search tool
+    │   ├── services.py       # Shared services, conversation sessions
     │   └── utils.py          # Helpers
     └── tests/
 ```
 
 ## Security
 
-- Only authorized Telegram users can interact with the bot (by numeric user ID, or by username as a fallback)
-- The agent only gets an allowlist of MCP tools: `delete_note`, `move_note` and `move_file` are withheld
-- MCP server runs as a local subprocess (no network exposure)
-- All secrets in `.env` (gitignored)
+- **Access.** Only authorized Telegram users can use the bot: numeric user IDs, or usernames as a fallback.
+- **Agent tools.** The agent gets an allowlist of MCP tools; `delete_note`, `move_note` and `move_file` are withheld. The MCP server is pinned to a known version and runs as a local subprocess with no network exposure.
+- **Web pages.** Page text is summarized by a model call that has no tools, so instructions hidden in a page can't edit your vault.
+- **Link fetching.** The SSRF guard blocks non-http(s) links and private, loopback and link-local addresses; it is re-checked after redirects. The browser itself can still reach those addresses; isolating the fetcher in its own network-restricted container is on the roadmap.
+- **Secrets and data.** All secrets live in `.env` (gitignored). Bot databases stay off the synced vault.
 
 ## Troubleshooting
 
 **Agent crashes with `SettingsError`**: Check your `.env` — all required variables must be set. `TELEGRAM_AUTHORIZED_USERS` should be plain usernames (e.g., `alice,bob`), not JSON; `TELEGRAM_AUTHORIZED_USER_IDS` must be plain numbers (e.g., `123456789`). At least one of the two must be set.
 
-**obsidian-sync unhealthy**: Run `docker compose logs obsidian-sync` — likely needs `ob login` (see step 2 above). Health is based on whether an `ob sync --continuous --path /vault` process is running (it runs as a child of the entrypoint, which supervises and restarts it), with a short startup grace period.
+**A message stays at 👀**: It's queued but not processed yet. `/status` shows how many messages are waiting or failed, and `docker compose logs -f agent` shows retries (`Capture failed; will retry`). After the last retry the raw text is saved to today's note tagged `#unprocessed`; search for that tag to find captures that missed enrichment.
+
+**Captures are stored verbatim (no tags or links)**: The model output couldn't be used or enrichment is off. If your deployment rejects `reasoning_effort`, set `COMPOSE_REASONING_EFFORT=` (empty).
+
+**obsidian-sync unhealthy**: Run `docker compose logs obsidian-sync` — it likely needs `ob login` (see step 3 above). Health is based on whether an `ob sync --continuous --path /vault` process is running (it runs as a child of the entrypoint, which supervises and restarts it), with a short startup grace period.
 
 If `docker compose up` stays in `waiting` for a while, run:
 - `docker compose ps`
@@ -237,13 +331,11 @@ If `docker compose up` stays in `waiting` for a while, run:
 
 `waiting` usually means Compose is waiting for the healthcheck gate before starting `agent`.
 
-If logs show `Another sync instance is already running for this vault.` repeatedly, a previous sync session hasn't been released yet (common right after a restart). The entrypoint now retries with exponential backoff and forwards stop signals so `ob` disconnects cleanly, so this should self-recover within a minute or two rather than hammer-restarting. If it stays stuck, a stale lock is jammed in the `obsidian-config` volume — clear it manually:
+If logs show `Another sync instance is already running for this vault.` repeatedly, a previous sync session hasn't been released yet (common right after a restart). The entrypoint retries with exponential backoff and forwards stop signals so `ob` disconnects cleanly, so this should self-recover within a minute or two. If it stays stuck, a stale lock is jammed in the `obsidian-config` volume — clear it manually:
 - `docker compose down`
 - `docker run --rm -v lazylogger_obsidian-config:/cfg alpine sh -lc 'find /cfg \( -name "*.lock" -o -name ".lock" -o -name "lock" \) -print -exec rm -rf {} +'`
 - `docker compose up -d --build`
 
-The sync container entrypoint also cleans stale lock files (including lock *directories*) at boot.
+**Agent replies "I'm having trouble right now"**: Set `LOG_LEVEL=DEBUG` and check `docker compose logs -f agent` to see tool calls and model responses.
 
-**Agent returns "I'm having trouble thinking"**: Set `LOG_LEVEL=DEBUG` and check `docker compose logs -f agent` to see tool calls and LLM responses.
-
-**Azure OpenAI 404**: The `AZURE_OPENAI_DEPLOYMENT` must match the exact deployment name in your Azure portal (not the model name).
+**Azure OpenAI 404**: `AZURE_OPENAI_DEPLOYMENT` must match the exact deployment name in your Azure portal (not the model name).
