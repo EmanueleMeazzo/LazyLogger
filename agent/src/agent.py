@@ -34,12 +34,18 @@ def create_llm(settings: Settings) -> ChatOpenAI:
     The v1 API speaks the stock OpenAI protocol, so this is ``ChatOpenAI`` with
     the resource's ``/openai/v1/`` base URL — the deployment name goes in
     ``model``. No ``temperature``: modern deployments reject it.
+
+    Responses API, not Chat Completions: reasoning deployments (gpt-6-luna)
+    reason by default and reject function tools on ``/chat/completions``
+    with a 400. Message content comes back as a list of blocks, so read
+    replies with ``.text``.
     """
     return ChatOpenAI(
         base_url=settings.azure_v1_base_url,
         api_key=settings.azure_openai_api_key,
         model=settings.azure_openai_deployment,
         max_tokens=settings.llm_max_tokens,
+        use_responses_api=True,
     )
 
 

@@ -201,13 +201,14 @@ async def _invoke_agent(agent: CompiledStateGraph, thread_id: str, text: str) ->
                             content=content_preview,
                         )
 
-                    # Final AI response
-                    elif msg_type == "ai" and msg.content:
-                        last_content = msg.content
+                    # Final AI response. `.text` not `.content`: the Responses
+                    # API returns a list of reasoning/text blocks, not a string.
+                    elif msg_type == "ai" and msg.text:
+                        last_content = str(msg.text)
                         logger.debug(
                             "LLM response",
                             node=node_name,
-                            content=msg.content[:300],
+                            content=last_content[:300],
                         )
 
     await asyncio.wait_for(_stream(), timeout=120.0)

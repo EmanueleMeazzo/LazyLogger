@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from langchain_core.messages import AIMessage
 
 from src import telegram_bot
 
@@ -610,8 +611,60 @@ async def test_invoke_agent_tolerates_middleware_no_op_updates():
     class FakeAgent:
         async def astream(self, _input, config, stream_mode):
             yield {"TrimConversation": None}
-            yield {"model": {"messages": [SimpleNamespace(type="ai", content="done")]}}
+            yield {"model": {"messages": [AIMessage(content="done")]}}
 
     result = await telegram_bot._invoke_agent(FakeAgent(), "7:20260814-100000", "hi")
 
     assert result == "done"
+
+
+@pytest.mark.asyncio
+async def test_invoke_agent_returns_plain_text_from_responses_api_blocks():
+    """The Responses API yields list content (reasoning + text blocks).
+
+    Replying with ``msg.content`` would hand Telegram a list of dicts; only the
+    text blocks belong in the reply.
+    """
+
+    class FakeAgent:
+        async def astream(self, _input, config, stream_mode):
+            yield {
+                "model": {
+                    "messages": [
+                        AIMessage(
+                            content=[
+                                {"type": "reasoning", "id": "rs_1", "summary": []},
+                                {"type": "text", "text": "Logged to today's note.", "id": "msg_1"},
+                            ],
+                            response_metadata={"model_provider": "openai"},
+                        )
+                    ]
+                }
+            }
+
+    result = await telegram_bot._invoke_agent(FakeAgent(), "7:20261128-100000", "hi")
+
+    assert result == "Logged to today's note."
+
+
+@pytest.mark.asyncio
+async def test_invoke_agent_skips_reasoning_only_ai_message():
+    """A reasoning-only AI turn has non-empty content but no text to reply with."""
+
+    class FakeAgent:
+        async def astream(self, _input, config, stream_mode):
+            yield {"model": {"messages": [AIMessage(content="Saved.")]}}
+            yield {
+                "model": {
+                    "messages": [
+                        AIMessage(
+                            content=[{"type": "reasoning", "id": "rs_2", "summary": []}],
+                            response_metadata={"model_provider": "openai"},
+                        )
+                    ]
+                }
+            }
+
+    result = await telegram_bot._invoke_agent(FakeAgent(), "7:20261128-100000", "hi")
+
+    assert result == "Saved."
