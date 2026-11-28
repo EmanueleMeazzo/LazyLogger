@@ -39,8 +39,16 @@ class Settings(BaseSettings):
     conversation_idle_minutes: int = 30
     conversation_max_tokens: int = 60000
 
-    # Capture enrichment master switch: one Azure call yields tags AND the
-    # people/projects/tasks consumed by entity-linking + task-extraction below.
+    # Durable capture queue (SQLite). Kept off the synced vault, like the checkpointer.
+    capture_queue_db_path: str = "/data/captures.sqlite"
+    # reasoning_effort sent with the per-capture compose call. "low" keeps it fast
+    # on reasoning deployments; set empty for deployments that reject the parameter.
+    compose_reasoning_effort: str = "low"
+
+    # Capture enrichment master switch. On: one compose call writes the bullet AND
+    # yields tags + the people/projects/tasks consumed by the two flags below.
+    # Off: text captures are stored verbatim with no model call (photos are
+    # still described, without metadata).
     enrichment_enabled: bool = True
     taxonomy_scan_limit: int = 60
     taxonomy_cache_ttl_seconds: int = 1800
@@ -87,6 +95,11 @@ class Settings(BaseSettings):
                     f"Telegram user IDs (got {part!r})"
                 )
         return v
+
+    @field_validator("compose_reasoning_effort", mode="after")
+    @classmethod
+    def normalize_reasoning_effort(cls, v: str) -> str:
+        return v.strip().lower()
 
     @model_validator(mode="after")
     def validate_authorization(self) -> Settings:

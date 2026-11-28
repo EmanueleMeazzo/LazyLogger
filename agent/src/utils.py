@@ -74,6 +74,31 @@ def local_date_stem(dt: datetime) -> str:
     return _stem(dt.astimezone(_user_tz()))
 
 
+def to_local(dt: datetime) -> datetime:
+    """``dt`` converted to the user's timezone (USER_TIMEZONE)."""
+    return dt.astimezone(_user_tz())
+
+
+def local_isoformat(dt: datetime) -> str:
+    """``dt`` as an ISO 8601 timestamp (seconds) in the user's timezone."""
+    return dt.astimezone(_user_tz()).isoformat(timespec="seconds")
+
+
+def daily_note_stem_for(dt: datetime) -> str:
+    """Daily-note basename ``YYYYMMDD`` for the user's local date of ``dt``."""
+    return local_date_stem(dt)
+
+
+def daily_note_path_for(dt: datetime) -> str:
+    """Vault-relative daily-note path ``YYYY/MM/YYYYMMDD.md`` for ``dt``'s local date.
+
+    Captures use the *message* time, not the processing time, so a queued job
+    retried after midnight still lands on the day it was sent.
+    """
+    local = dt.astimezone(_user_tz())
+    return f"{local.year}/{local.month:02d}/{_stem(local)}.md"
+
+
 def today_daily_note_stem() -> str:
     """Return today's daily-note basename ``YYYYMMDD`` (no folders, no extension).
 

@@ -150,3 +150,46 @@ async def test_extract_allows_redirect_to_public_host(tmp_path):
 
     assert result.success is True
     assert result.extracted_text == "body text"
+
+
+# --- review findings ---
+
+
+@pytest.mark.asyncio
+async def test_unresolvable_host_is_a_failed_extraction_not_an_exception(tmp_path, monkeypatch):
+    """Raising here made the queue retry for ~6 minutes, then log raw text."""
+    import socket
+
+    extractor = LinkExtractor(_vault_settings(tmp_path))
+
+    def boom(hostname):
+        raise socket.gaierror("Name or service not known")
+
+    monkeypatch.setattr(extractor, "_resolve_ips", boom)
+
+    result = await extractor.extract("https://no-such-host.invalid/x")
+
+    assert result.success is False
+    assert "resolve" in (result.error or "").lower()
+
+
+@pytest.mark.asyncio
+async def test_invalid_port_is_a_failed_extraction_not_an_exception(tmp_path):
+    extractor = LinkExtractor(_vault_settings(tmp_path))
+
+    result = await extractor.extract("http://example.com:99999/")
+
+    assert result.success is False
+
+
+def test_extract_urls_keeps_balanced_parentheses():
+    extractor = LinkExtractor(StubSettings())
+    text = (
+        "see https://en.wikipedia.org/wiki/Python_(programming_language) "
+        "and (https://example.com/a)"
+    )
+
+    assert extractor.extract_urls(text) == [
+        "https://en.wikipedia.org/wiki/Python_(programming_language)",
+        "https://example.com/a",
+    ]

@@ -9,6 +9,11 @@ from langchain_core.messages import (
 )
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 
+from types import SimpleNamespace
+
+import pytest
+
+from src import agent as agent_module
 from src.agent import build_trim_middleware
 
 
@@ -110,3 +115,86 @@ def test_system_messages_are_not_counted_or_kept():
     assert update is not None
     survivors = update["messages"][1:]
     assert not any(isinstance(m, SystemMessage) for m in survivors)
+
+
+@pytest.mark.asyncio
+async def test_invoke_agent_tolerates_middleware_no_op_updates():
+    """A middleware node that makes no state change streams ``None``.
+
+    ``TrimConversation`` returns None whenever the conversation already fits,
+    so ``stream_mode="updates"`` yields ``{"TrimConversation": None}``. Calling
+    ``.get()`` on that raised AttributeError and broke every message.
+    """
+
+    class FakeAgent:
+        async def astream(self, _input, config, stream_mode):
+            yield {"TrimConversation": None}
+            yield {"model": {"messages": [AIMessage(content="done")]}}
+
+    result = await agent_module.invoke_agent(FakeAgent(), "7:20260814-100000", "hi")
+
+    assert result == "done"
+
+
+@pytest.mark.asyncio
+async def test_invoke_agent_returns_plain_text_from_responses_api_blocks():
+    """The Responses API yields list content (reasoning + text blocks).
+
+    Replying with ``msg.content`` would hand Telegram a list of dicts; only the
+    text blocks belong in the reply.
+    """
+
+    class FakeAgent:
+        async def astream(self, _input, config, stream_mode):
+            yield {
+                "model": {
+                    "messages": [
+                        AIMessage(
+                            content=[
+                                {"type": "reasoning", "id": "rs_1", "summary": []},
+                                {"type": "text", "text": "Logged to today's note.", "id": "msg_1"},
+                            ],
+                            response_metadata={"model_provider": "openai"},
+                        )
+                    ]
+                }
+            }
+
+    result = await agent_module.invoke_agent(FakeAgent(), "7:20261128-100000", "hi")
+
+    assert result == "Logged to today's note."
+
+
+@pytest.mark.asyncio
+async def test_invoke_agent_skips_reasoning_only_ai_message():
+    """A reasoning-only AI turn has non-empty content but no text to reply with."""
+
+    class FakeAgent:
+        async def astream(self, _input, config, stream_mode):
+            yield {"model": {"messages": [AIMessage(content="Saved.")]}}
+            yield {
+                "model": {
+                    "messages": [
+                        AIMessage(
+                            content=[{"type": "reasoning", "id": "rs_2", "summary": []}],
+                            response_metadata={"model_provider": "openai"},
+                        )
+                    ]
+                }
+            }
+
+    result = await agent_module.invoke_agent(FakeAgent(), "7:20261128-100000", "hi")
+
+    assert result == "Saved."
+
+
+def test_time_context_tells_the_agent_what_today_is(monkeypatch):
+    from datetime import datetime, timezone
+
+    monkeypatch.setenv("USER_TIMEZONE", "Europe/Rome")
+    sent = datetime(2026, 11, 28, 9, 15, tzinfo=timezone.utc)
+
+    header = agent_module.time_context(sent)
+
+    assert "2026-11-28" in header and "Saturday" in header and "10:15" in header
+    assert "2026/11/20261128.md" in header

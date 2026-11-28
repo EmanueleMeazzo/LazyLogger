@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import os
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -9,6 +12,8 @@ from langchain_openai import ChatOpenAI
 from langchain.agents import create_agent
 from langchain.agents.middleware import before_model
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
+
+from .utils import daily_note_path_for, to_local
 
 if TYPE_CHECKING:
     from langchain.agents.middleware import AgentMiddleware
@@ -26,6 +31,22 @@ def load_system_prompt(path: str) -> str:
     text = Path(path).read_text(encoding="utf-8")
     logger.info("Loaded system prompt", path=path, length=len(text))
     return text
+
+
+def time_context(when: datetime) -> str:
+    """A one-line header telling the agent what "now" and "today" are.
+
+    Captures are written by Python and never pass through the agent's thread,
+    so without this the model guesses the date (it once searched a day three
+    months off) and can't find what was noted today.
+    """
+    local = to_local(when)
+    tz_name = os.environ.get("USER_TIMEZONE", "UTC")
+    return (
+        f"[Context — now: {local:%Y-%m-%d %H:%M} ({local:%A}), timezone {tz_name}. "
+        f"Today's daily note: {daily_note_path_for(when)}; captures are written there "
+        "directly, so read it for anything noted today.]"
+    )
 
 
 def create_llm(settings: Settings) -> ChatOpenAI:
@@ -113,3 +134,59 @@ def build_agent(
         max_context_tokens=settings.conversation_max_tokens,
     )
     return agent
+
+
+async def invoke_agent(agent: CompiledStateGraph, thread_id: str, text: str) -> str:
+    """Invoke the LangGraph agent and return the response text."""
+    config = {"configurable": {"thread_id": thread_id}}
+    logger.debug("Agent invocation started", thread_id=thread_id, input=text)
+
+    last_content: str = ""
+
+    async def _stream() -> None:
+        nonlocal last_content
+        async for event in agent.astream(
+            {"messages": [{"role": "user", "content": text}]},
+            config=config,
+            stream_mode="updates",
+        ):
+            for node_name, node_output in event.items():
+                # Middleware nodes emit None when they make no state update
+                # (e.g. TrimConversation when the conversation already fits).
+                messages = (node_output or {}).get("messages", [])
+                for msg in messages:
+                    msg_type = msg.type if hasattr(msg, "type") else type(msg).__name__
+
+                    # LLM decided to call tool(s)
+                    if hasattr(msg, "tool_calls") and msg.tool_calls:
+                        for tc in msg.tool_calls:
+                            logger.debug(
+                                "Tool call",
+                                node=node_name,
+                                tool=tc.get("name"),
+                                args=tc.get("args"),
+                            )
+
+                    # Tool result came back
+                    elif msg_type == "tool":
+                        content_preview = str(msg.content)[:500]
+                        logger.debug(
+                            "Tool result",
+                            node=node_name,
+                            tool=getattr(msg, "name", "?"),
+                            content=content_preview,
+                        )
+
+                    # Final AI response. `.text` not `.content`: the Responses
+                    # API returns a list of reasoning/text blocks, not a string.
+                    elif msg_type == "ai" and msg.text:
+                        last_content = str(msg.text)
+                        logger.debug(
+                            "LLM response",
+                            node=node_name,
+                            content=last_content[:300],
+                        )
+
+    await asyncio.wait_for(_stream(), timeout=120.0)
+    logger.debug("Agent invocation finished", thread_id=thread_id)
+    return last_content or "I processed your request but have nothing to report."

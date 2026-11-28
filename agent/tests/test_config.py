@@ -79,6 +79,24 @@ class TestSettings:
             assert s.get_authorized_users() == {"alice"}
             assert s.get_authorized_user_ids() == set()
 
+    def test_capture_pipeline_defaults(self):
+        env = {**self.BASE_ENV, "TELEGRAM_AUTHORIZED_USERS": "alice"}
+        with patch.dict(os.environ, env, clear=True):
+            s = Settings(_env_file=None)
+            # Next to the checkpointer on the agent-data volume, off the synced vault.
+            assert s.capture_queue_db_path == "/data/captures.sqlite"
+            assert s.compose_reasoning_effort == "low"
+
+    def test_compose_reasoning_effort_can_be_disabled(self):
+        """Deployments that reject the parameter need a way to not send it."""
+        env = {
+            **self.BASE_ENV,
+            "TELEGRAM_AUTHORIZED_USERS": "alice",
+            "COMPOSE_REASONING_EFFORT": " ",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            assert Settings(_env_file=None).compose_reasoning_effort == ""
+
     def test_smart_search_defaults(self):
         env = {
             "AZURE_OPENAI_ENDPOINT": "https://test.openai.azure.com/",

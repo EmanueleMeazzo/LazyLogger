@@ -20,7 +20,10 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger()
 
-URL_PATTERN = re.compile(r"https?://[^\s<>()\[\]{}\"']+", re.IGNORECASE)
+# Parentheses are allowed inside a URL (Wikipedia: `/wiki/Python_(language)`);
+# `_trim_url` drops a trailing `)` only when it is unbalanced, e.g. "(see URL)".
+URL_PATTERN = re.compile(r"https?://[^\s<>\[\]{}\"']+", re.IGNORECASE)
+_TRAILING_PUNCT = ".,;:!?\"'"
 
 # Query parameters that identify the click, not the page. Dropping them makes
 # the same article shared from two places resolve to one link note.
@@ -38,6 +41,17 @@ _HOST_TRACKING_PARAMS = {
     "spotify.com": frozenset({"si"}),
 }
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _trim_url(url: str) -> str:
+    """Drop trailing sentence punctuation and unbalanced closing parentheses."""
+    while True:
+        trimmed = url.rstrip(_TRAILING_PUNCT)
+        if trimmed.endswith(")") and trimmed.count(")") > trimmed.count("("):
+            trimmed = trimmed[:-1]
+        if trimmed == url:
+            return url
+        url = trimmed
 
 
 def _host_tracking_params(hostname: str) -> frozenset[str]:
@@ -62,7 +76,10 @@ def normalize_url(url: str) -> str:
         return url
 
     host = f"[{hostname}]" if ":" in hostname else hostname
-    port = parsed.port
+    try:
+        port = parsed.port
+    except ValueError:  # out of range / not a number — extract() rejects it
+        return url
     netloc = host if port is None or port == _DEFAULT_PORTS.get(scheme) else f"{host}:{port}"
 
     query = parsed.query
@@ -112,7 +129,7 @@ class LinkExtractor:
         seen: set[str] = set()
         urls: list[str] = []
         for match in URL_PATTERN.findall(text):
-            url = match.rstrip(".,;:!?)\"")
+            url = _trim_url(match)
             if url not in seen:
                 seen.add(url)
                 urls.append(url)
@@ -124,7 +141,10 @@ class LinkExtractor:
         canonical_url = normalize_url(url)
         captured_at = datetime.now(tz=timezone.utc).isoformat()
 
-        allowed, error = await self._is_allowed_url(parsed)
+        try:
+            allowed, error = await self._is_allowed_url(parsed)
+        except Exception as exc:
+            allowed, error = False, f"Invalid link: {exc}"
         if not allowed:
             return self._make_result(
                 url, canonical_url, domain, captured_at,
@@ -196,6 +216,11 @@ class LinkExtractor:
         if not parsed.hostname:
             return False, "Invalid URL hostname"
 
+        try:
+            parsed.port
+        except ValueError:
+            return False, "Invalid port"
+
         hostname = parsed.hostname.lower()
 
         if self._matches_domain_list(hostname, self._blocked_domains):
@@ -210,7 +235,10 @@ class LinkExtractor:
         if hostname in self._dns_cache:
             resolved_ips = self._dns_cache[hostname]
         else:
-            resolved_ips = await asyncio.to_thread(self._resolve_ips, hostname)
+            try:
+                resolved_ips = await asyncio.to_thread(self._resolve_ips, hostname)
+            except (OSError, UnicodeError):  # socket.gaierror is an OSError
+                return False, "Could not resolve host"
             if not resolved_ips:
                 return False, "Could not resolve host"
             self._dns_cache[hostname] = resolved_ips

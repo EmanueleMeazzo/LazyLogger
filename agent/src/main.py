@@ -10,7 +10,8 @@ import logging
 import os
 import signal
 import sys
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
+from functools import partial
 from pathlib import Path
 
 import structlog
@@ -20,14 +21,23 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from openai import AsyncAzureOpenAI, AsyncOpenAI
 
 from .agent import build_agent, load_system_prompt
+from .capture_queue import CaptureQueue, CaptureWorker
 from .config import Settings
 from .enrichment import EntityCatalog, TaxonomyCache
 from .link_extractor import LinkExtractor
 from .mcp_client import MCP_SERVER_NAME, create_mcp_client, filter_tools, watch_session
+from .pipeline import give_up, process_job
+from .services import Services, SessionTracker
 from .smart_search import build_smart_search_tool
 from .telegram_bot import build_application
+from .vault import Vault
 
 logger = structlog.get_logger()
+
+# Finished capture jobs are kept a week for debugging, then pruned at startup.
+DONE_JOB_RETENTION_SECONDS = 7 * 24 * 3600
+# Must stay under the compose stop_grace_period (30s) for the agent service.
+WORKER_SHUTDOWN_GRACE_SECONDS = 20
 
 
 def setup_logging(log_level: str) -> None:
@@ -110,37 +120,62 @@ async def async_main() -> None:
     # Create the LangChain agent
     agent = build_agent(settings, tools, system_prompt, checkpointer)
 
+    # Durable capture queue: requeue jobs a crash/deploy interrupted, drop old
+    # finished ones. Lives on the agent-data volume next to the checkpointer.
+    queue = CaptureQueue(settings.capture_queue_db_path)
+    recovered = queue.recover()
+    pruned = queue.prune(DONE_JOB_RETENTION_SECONDS)
+    logger.info(
+        "Capture queue ready",
+        path=settings.capture_queue_db_path,
+        recovered=recovered,
+        pruned=pruned,
+        **queue.counts(),
+    )
+
     # Build Telegram application
     telegram_app = build_application(settings)
-    telegram_app.bot_data["agent"] = agent
-    telegram_app.bot_data["tools"] = tools
-    telegram_app.bot_data["mcp_client"] = mcp_client
-    telegram_app.bot_data["link_extractor"] = LinkExtractor(settings)
-    # Azure v1 API: the stock OpenAI client against the resource's /openai/v1/
-    # base URL. Callers pass the deployment name as `model=` per request.
-    telegram_app.bot_data["openai_client"] = AsyncOpenAI(
-        api_key=settings.azure_openai_api_key,
-        base_url=settings.azure_v1_base_url,
+    services = Services(
+        settings=settings,
+        agent=agent,
+        tools=tools,
+        # Azure v1 API: the stock OpenAI client against the resource's /openai/v1/
+        # base URL. Callers pass the deployment name as `model=` per request.
+        openai_client=AsyncOpenAI(
+            api_key=settings.azure_openai_api_key,
+            base_url=settings.azure_v1_base_url,
+        ),
+        # Whisper is the exception: the v1 /audio/transcriptions route 404s on
+        # Whisper deployments (it only resolves the newer transcribe models), so
+        # transcription keeps the legacy deployment-scoped client. Verified against
+        # the resource — swapping this to the v1 client silently breaks voice notes.
+        transcription_client=AsyncAzureOpenAI(
+            api_key=settings.azure_openai_api_key,
+            azure_endpoint=settings.azure_openai_endpoint,
+            api_version=settings.azure_openai_api_version,
+        ),
+        vault=Vault(settings.mcp_vault_path),
+        queue=queue,
+        sessions=SessionTracker(settings.conversation_idle_minutes),
+        link_extractor=LinkExtractor(settings),
+        taxonomy_cache=TaxonomyCache(
+            settings.mcp_vault_path,
+            settings.taxonomy_scan_limit,
+            settings.taxonomy_cache_ttl_seconds,
+        ),
+        entity_catalog=EntityCatalog(
+            settings.mcp_vault_path,
+            settings.entities_folder,
+            settings.entity_cache_ttl_seconds,
+        ),
     )
-    # Whisper is the exception: the v1 /audio/transcriptions route 404s on
-    # Whisper deployments (it only resolves the newer transcribe models), so
-    # transcription keeps the legacy deployment-scoped client. Verified against
-    # the resource — swapping this to the v1 client silently breaks voice notes.
-    telegram_app.bot_data["transcription_client"] = AsyncAzureOpenAI(
-        api_key=settings.azure_openai_api_key,
-        azure_endpoint=settings.azure_openai_endpoint,
-        api_version=settings.azure_openai_api_version,
+    bot = telegram_app.bot
+    services.worker = CaptureWorker(
+        queue,
+        partial(process_job, services, bot),
+        partial(give_up, services, bot),
     )
-    telegram_app.bot_data["taxonomy_cache"] = TaxonomyCache(
-        settings.mcp_vault_path,
-        settings.taxonomy_scan_limit,
-        settings.taxonomy_cache_ttl_seconds,
-    )
-    telegram_app.bot_data["entity_catalog"] = EntityCatalog(
-        settings.mcp_vault_path,
-        settings.entities_folder,
-        settings.entity_cache_ttl_seconds,
-    )
+    telegram_app.bot_data["services"] = services
 
     # Start health server
     health_runner = await start_health_server(settings.health_port)
@@ -164,6 +199,8 @@ async def async_main() -> None:
     # so the process exits and the container restart policy recovers it.
     watchdog = asyncio.create_task(watch_session(mcp_session, stop))
     mcp_failed = False
+    # The capture worker drains the queue (including anything recovered above).
+    worker_task = asyncio.create_task(services.worker.run(stop))
 
     try:
         await stop.wait()
@@ -172,17 +209,28 @@ async def async_main() -> None:
     finally:
         # Graceful shutdown
         logger.info("Shutting down...")
+        stop.set()
+        # Stop taking new messages, then let the worker finish its current job
+        # (it still needs the bot to reply). An unfinished job stays queued and
+        # is recovered on the next start.
         await telegram_app.updater.stop()
+        try:
+            await asyncio.wait_for(worker_task, timeout=WORKER_SHUTDOWN_GRACE_SECONDS)
+        except TimeoutError:
+            logger.warning("Capture worker still busy at shutdown; job will resume next start")
+            worker_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker_task
         await telegram_app.stop()
         await telegram_app.shutdown()
         await health_runner.cleanup()
-        # Close OpenAI clients
-        await telegram_app.bot_data["openai_client"].close()
-        await telegram_app.bot_data["transcription_client"].close()
+        # Close OpenAI clients and the queue
+        await services.openai_client.close()
+        await services.transcription_client.close()
+        queue.close()
         # Stop the watchdog, then close the MCP session (terminates the server
         # subprocess). MultiServerMCPClient itself is NOT an async context
         # manager — only the session it hands out is.
-        stop.set()
         mcp_failed = await watchdog
         await exit_stack.aclose()
         # Close the persistent checkpointer connection

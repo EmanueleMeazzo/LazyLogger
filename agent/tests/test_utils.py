@@ -220,3 +220,29 @@ class TestLocalDateStem:
         with patch.dict("os.environ", {"USER_TIMEZONE": "UTC"}):
             dt = datetime(2026, 8, 14, 22, 10, tzinfo=timezone.utc)
             assert local_date_stem(dt) == "20260814"
+
+
+class TestMessageDatedPaths:
+    """A queued job can be processed after midnight; it must land on the day it was sent."""
+
+    LATE_UTC = __import__("datetime").datetime(
+        2026, 11, 28, 23, 30, tzinfo=__import__("datetime").timezone.utc
+    )
+
+    def test_daily_note_path_for_uses_the_users_local_date(self):
+        from src.utils import daily_note_path_for
+
+        with patch.dict("os.environ", {"USER_TIMEZONE": "Europe/Rome"}):
+            assert daily_note_path_for(self.LATE_UTC) == "2026/11/20261129.md"
+
+    def test_daily_note_stem_for_uses_the_users_local_date(self):
+        from src.utils import daily_note_stem_for
+
+        with patch.dict("os.environ", {"USER_TIMEZONE": "Europe/Rome"}):
+            assert daily_note_stem_for(self.LATE_UTC) == "20261129"
+
+    def test_local_isoformat_is_seconds_precision_in_user_tz(self):
+        from src.utils import local_isoformat
+
+        with patch.dict("os.environ", {"USER_TIMEZONE": "Europe/Rome"}):
+            assert local_isoformat(self.LATE_UTC) == "2026-11-29T00:30:00+01:00"
