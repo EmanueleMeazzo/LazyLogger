@@ -11,6 +11,11 @@ LazyLogger is a self-hosted AI agent that bridges a Telegram bot to an Obsidian 
 
 The agent does **not** run MCP over the network — `mcp_client.py` uses `MultiServerMCPClient` with `transport: "stdio"`, so the MCP server lifetime is tied to the agent process.
 
+- `main.async_main` opens **one long-lived** MCP session (`client.session(...)` + `load_mcp_tools`). Don't go back to `client.get_tools()`: without a session it spawns a fresh Node process for every tool call (~1.6s each, measured).
+- `mcp_client.watch_session` pings that session; if the server stops answering it stops the process (exit code 1) so the container restarts.
+- The server is pinned (`MCP_OBSIDIAN_PACKAGE`, and the Dockerfile's `npm install -g` — a test keeps them in sync) and launched via the installed `mcp-obsidian` binary, with pinned `npx` as the local-dev fallback. Upstream renamed the package to `@bitbonsai/mcpvault`.
+- Only `mcp_client.ALLOWED_MCP_TOOLS` reach the agent. `delete_note`/`move_note`/`move_file` are withheld on purpose: the agent also reads untrusted web text. A tool added by a server upgrade stays off until it's added to the allowlist.
+
 ## Request Flow (read this before changing handlers)
 
 `agent/src/telegram_bot.py::handle_message` is the single entry for non-command messages. It branches by attachment type **before** going to the LLM:
@@ -38,8 +43,8 @@ Daily-note path is `YYYY/MM/YYYYMMDD.md` from `utils.today_daily_note_path()`, w
 
 ## Auth and Safety
 
-- Authorization is by **Telegram username** (not user ID). `Settings.get_authorized_users()` lowercases and strips `@`; `_check_authorized` compares case-insensitively. Users without a `username` set on their Telegram account cannot be authorized.
-- `LinkExtractor._is_allowed_url` blocks non-http(s), enforces `URL_ALLOWED_DOMAINS`/`URL_BLOCKED_DOMAINS`, and (unless `URL_ALLOW_PRIVATE_NETS=true`) does a DNS resolution and rejects private/loopback/link-local/reserved/multicast IPs. Don't bypass this — it's the SSRF guard for the URL capture path.
+- Authorization prefers **numeric user IDs** (`TELEGRAM_AUTHORIZED_USER_IDS`). When any ID is configured, usernames are ignored — a username can be changed and re-claimed. Without IDs, `TELEGRAM_AUTHORIZED_USERS` is the fallback (`get_authorized_users()` lowercases and strips `@`; users without a username can't be authorized that way). `/status` shows the caller's ID; at least one of the two settings must be set.
+- `LinkExtractor._is_allowed_url` blocks non-http(s), enforces `URL_ALLOWED_DOMAINS`/`URL_BLOCKED_DOMAINS`, and (unless `URL_ALLOW_PRIVATE_NETS=true`) does a DNS resolution and rejects private/loopback/link-local/reserved/multicast IPs. Don't bypass this — it's the SSRF guard for the URL capture path. It is re-run on the crawler's final URL after redirects, and content is discarded if that fails; the request itself has still been made (fully closing that needs the fetcher in its own network-restricted container).
 - The agent system prompt forbids deleting or overwriting whole notes; respect this when adding new tool flows.
 
 ## Commands
@@ -97,6 +102,6 @@ docker compose up -d --build
 ## Conventions
 
 - Vault writes that aren't note edits (binary attachments) happen in Python and live under `Attachments/YYYY/MM/` (`ATTACHMENTS_FOLDER`); the agent only edits the markdown that links to them.
-- Captured-link notes go under `Links/YYYY/MM/{date}-{slug}-{hash}.md` (`LINK_NOTES_FOLDER`); the path is built by `LinkExtractor._build_note_path` and passed to the agent — don't have the LLM invent paths.
+- Captured-link notes go under `Links/YYYY/MM/{date}-{slug}-{hash}.md` (`LINK_NOTES_FOLDER`); the path is built by `LinkExtractor._build_note_path` and passed to the agent — don't have the LLM invent paths. `{hash}` is over `normalize_url()` (tracking params/fragments stripped); `_find_existing_note` reuses an earlier note for the same URL (any date), and the prompt then tells the agent to update it in place.
 - `TASKS.md` is a frozen build log from initial bring-up and is gitignored on a per-clone basis. Don't update it for ongoing work.
 - `LazyLogger-specs.md` is the original design spec; treat it as historical context, not as current behavior.

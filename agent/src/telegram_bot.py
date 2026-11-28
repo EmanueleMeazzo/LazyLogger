@@ -45,6 +45,9 @@ logger = structlog.get_logger()
 TRANSCRIBED_AUDIO_PREFIX = "[Transcribed audio] "
 SUPPORTED_AUDIO_MIME_PREFIX = "audio/"
 ATTACHMENT_STEM_MAX_LENGTH = 50
+# A ceiling, not a target: reasoning deployments spend part of it thinking
+# before they write the 2-4 bullets, so leave headroom (see enrichment.py).
+PHOTO_MAX_COMPLETION_TOKENS = 1000
 _SAFE_ATTACHMENT_EXT_RE = re.compile(r"^\.[a-z0-9]{1,10}$")
 
 # Daily-note section headings — kept identical to the template in system_prompt.md
@@ -104,8 +107,20 @@ class AttachmentPayload:
 
 
 def _check_authorized(update: Update, settings: Settings) -> bool:
+    """IDs are authoritative when configured; usernames are only a fallback.
+
+    A username can be changed and then claimed by someone else, so once
+    TELEGRAM_AUTHORIZED_USER_IDS is set, usernames are deliberately ignored.
+    """
     user = update.effective_user
-    if user.username and user.username.lower() in settings.get_authorized_users():
+    allowed_ids = settings.get_authorized_user_ids()
+    if allowed_ids:
+        authorized = user.id in allowed_ids
+    else:
+        authorized = bool(
+            user.username and user.username.lower() in settings.get_authorized_users()
+        )
+    if authorized:
         return True
     logger.warning(
         "Unauthorized access attempt",
@@ -444,10 +459,16 @@ async def _analyze_photo_with_azure(
             },
         ],
         # These Azure deployments (gpt-5 family) reject `max_tokens`.
-        max_completion_tokens=220,
+        max_completion_tokens=PHOTO_MAX_COMPLETION_TOKENS,
     )
-    content = (response.choices[0].message.content or "").strip()
+    choice = response.choices[0]
+    content = (choice.message.content or "").strip()
     if not content:
+        if getattr(choice, "finish_reason", None) == "length":
+            raise ValueError(
+                "Photo analysis hit the completion-token cap "
+                f"({PHOTO_MAX_COMPLETION_TOKENS}) before producing text"
+            )
         raise ValueError("Photo analysis returned empty text")
     return content
 
@@ -567,6 +588,24 @@ def _build_link_capture_prompt(result: LinkExtractionResult) -> str:
     daily_path = today_daily_note_path()
     captured_at = result.captured_at
     title = result.title.replace("\n", " ").strip()
+    if result.note_exists:
+        note_steps = (
+            "This URL was captured before: its link note already exists at the target path.\n"
+            "1) `read_note` the existing link note. Do not recreate or overwrite it, and keep its "
+            "`created` value. Merge any new relevant topical tags into its `tags` with "
+            "`update_frontmatter` (merge: true).\n"
+            "2) Only if the extracted content below differs materially from the note's synopsis, "
+            "refresh the synopsis in place with `patch_note`; otherwise leave the body alone.\n"
+        )
+    else:
+        note_steps = (
+            "1) Create the link note at the target path. Use `write_note` with a `frontmatter` "
+            "object containing: type: link, created (the captured time above), source: telegram, "
+            "url, canonical_url, domain, title, and a `tags` list that includes `link` plus any "
+            "relevant topical tags drawn from the content.\n"
+            "2) In the note body, write a concise synopsis (3-5 bullet points) based only on the "
+            "extracted content below.\n"
+        )
     return (
         "Process this captured web link and save it into Obsidian.\n\n"
         f"- Original URL: {result.url}\n"
@@ -577,12 +616,7 @@ def _build_link_capture_prompt(result: LinkExtractionResult) -> str:
         f"- Link note target path: {result.note_path}\n"
         f"- Daily note path for backlink: {daily_path}\n\n"
         "Required actions:\n"
-        "1) Create or update the link note at the target path. Use `write_note` with a `frontmatter` "
-        "object containing: type: link, created (the captured time above), source: telegram, url, "
-        "canonical_url, domain, title, and a `tags` list that includes `link` plus any relevant "
-        "topical tags drawn from the content.\n"
-        "2) In the note body, write a concise synopsis (3-5 bullet points) based only on the "
-        "extracted content below.\n"
+        f"{note_steps}"
         f"3) In today's daily note, append under the `{SECTION_LINKS}` section a bullet with the URL, "
         "a wikilink to the dedicated link note, and a one-line synopsis.\n"
         "4) Confirm what was written and where.\n\n"
@@ -932,7 +966,9 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         update,
         "Status: Running\n"
         f"MCP tools loaded: {len(tool_names)}\n"
-        f"Tools: {', '.join(tool_names) if tool_names else 'none'}"
+        f"Tools: {', '.join(tool_names) if tool_names else 'none'}\n"
+        f"Your Telegram user ID: {update.effective_user.id} "
+        "(put it in TELEGRAM_AUTHORIZED_USER_IDS)"
     )
 
 

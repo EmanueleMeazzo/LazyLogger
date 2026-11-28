@@ -10,10 +10,12 @@ import logging
 import os
 import signal
 import sys
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 import structlog
 from aiohttp import web
+from langchain_mcp_adapters.tools import load_mcp_tools
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from openai import AsyncAzureOpenAI, AsyncOpenAI
 
@@ -21,7 +23,7 @@ from .agent import build_agent, load_system_prompt
 from .config import Settings
 from .enrichment import EntityCatalog, TaxonomyCache
 from .link_extractor import LinkExtractor
-from .mcp_client import create_mcp_client
+from .mcp_client import MCP_SERVER_NAME, create_mcp_client, filter_tools, watch_session
 from .smart_search import build_smart_search_tool
 from .telegram_bot import build_application
 
@@ -73,10 +75,23 @@ async def async_main() -> None:
     # Load system prompt
     system_prompt = load_system_prompt(settings.system_prompt_path)
 
-    # Initialize MCP client and get tools
+    if not settings.get_authorized_user_ids():
+        logger.warning(
+            "Authorizing by Telegram username only. Usernames can be changed and "
+            "re-claimed; set TELEGRAM_AUTHORIZED_USER_IDS (see /status for your ID)."
+        )
+
+    # Initialize MCP client and open ONE long-lived session. `get_tools()` without
+    # a session starts a fresh stdio session — i.e. spawns a new Node process —
+    # for every single tool call; a capture makes several. The exit stack owns
+    # the session (entered and exited in this task, as anyio requires).
     logger.info("Connecting to MCP server...")
+    exit_stack = AsyncExitStack()
     mcp_client = create_mcp_client(settings)
-    tools = await mcp_client.get_tools()
+    mcp_session = await exit_stack.enter_async_context(
+        mcp_client.session(MCP_SERVER_NAME)
+    )
+    tools = filter_tools(await load_mcp_tools(mcp_session))
     # Local structured-retrieval tool, alongside the MCP tools. build_agent's
     # loop sets handle_tool_error=True on it too (it's a StructuredTool).
     tools.append(build_smart_search_tool(settings))
@@ -145,6 +160,11 @@ async def async_main() -> None:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop.set)
 
+    # If the MCP server dies, every vault tool fails; the watchdog sets `stop`
+    # so the process exits and the container restart policy recovers it.
+    watchdog = asyncio.create_task(watch_session(mcp_session, stop))
+    mcp_failed = False
+
     try:
         await stop.wait()
     except (KeyboardInterrupt, SystemExit):
@@ -159,13 +179,19 @@ async def async_main() -> None:
         # Close OpenAI clients
         await telegram_app.bot_data["openai_client"].close()
         await telegram_app.bot_data["transcription_client"].close()
-        # NOTE: MultiServerMCPClient (langchain-mcp-adapters >=0.1.0) is NOT an
-        # async context manager — calling __aexit__ raises NotImplementedError.
-        # With per-call stdio sessions there's nothing to close here; the MCP
-        # subprocess is reaped when this process exits.
+        # Stop the watchdog, then close the MCP session (terminates the server
+        # subprocess). MultiServerMCPClient itself is NOT an async context
+        # manager — only the session it hands out is.
+        stop.set()
+        mcp_failed = await watchdog
+        await exit_stack.aclose()
         # Close the persistent checkpointer connection
         await checkpointer_cm.__aexit__(None, None, None)
         logger.info("Shutdown complete.")
+
+    if mcp_failed:
+        # Non-zero so the failure is visible in `docker compose ps` / local runs.
+        raise SystemExit(1)
 
 
 def main() -> None:

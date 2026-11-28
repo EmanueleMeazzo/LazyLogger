@@ -267,10 +267,30 @@ async def test_analyze_photo_with_azure_returns_text():
     create_mock.assert_awaited_once()
     kwargs = create_mock.await_args.kwargs
     # gpt-5 deployments reject max_tokens/temperature — pin the SDK contract.
-    assert kwargs["max_completion_tokens"] == 220
+    # Reasoning deployments spend part of the cap thinking; leave headroom.
+    assert kwargs["max_completion_tokens"] >= 1000
     assert "max_tokens" not in kwargs
     assert "temperature" not in kwargs
 
+
+
+@pytest.mark.asyncio
+async def test_analyze_photo_with_azure_names_the_token_cap_when_truncated():
+    """A cut-off response should say why it's empty, not just 'empty text'."""
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=""), finish_reason="length")]
+    )
+    fake_client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=response)))
+    )
+
+    with pytest.raises(ValueError, match="token"):
+        await telegram_bot._analyze_photo_with_azure(
+            client=fake_client,
+            deployment="gpt-5",
+            photo_bytes=b"image-bytes",
+            mime_type="image/jpeg",
+        )
 
 def test_build_photo_capture_prompt_includes_core_info():
     payload = telegram_bot.AttachmentPayload(
@@ -668,3 +688,91 @@ async def test_invoke_agent_skips_reasoning_only_ai_message():
     result = await telegram_bot._invoke_agent(FakeAgent(), "7:20261128-100000", "hi")
 
     assert result == "Saved."
+
+
+def _link_result(note_exists: bool):
+    from src.link_extractor import LinkExtractionResult
+
+    return LinkExtractionResult(
+        url="https://example.com/post?utm_source=x",
+        canonical_url="https://example.com/post",
+        title="A Post",
+        extracted_text="body",
+        captured_at="2026-11-28T10:00:00+00:00",
+        domain="example.com",
+        note_path="Links/2026/05/20260501-a-post-1234abcd.md",
+        success=True,
+        note_exists=note_exists,
+    )
+
+
+def test_build_link_capture_prompt_creates_a_new_note():
+    prompt = telegram_bot._build_link_capture_prompt(_link_result(note_exists=False))
+
+    assert "write_note" in prompt
+    assert "already exists" not in prompt
+
+
+def test_build_link_capture_prompt_updates_an_existing_note_in_place():
+    """A re-shared URL must not overwrite the earlier note (or its `created`)."""
+    prompt = telegram_bot._build_link_capture_prompt(_link_result(note_exists=True))
+
+    assert "already exists" in prompt
+    assert "read_note" in prompt
+    assert "merge: true" in prompt
+    assert "Use `write_note`" not in prompt
+
+
+def _auth_settings(user_ids=(), usernames=()):
+    return SimpleNamespace(
+        get_authorized_user_ids=lambda: set(user_ids),
+        get_authorized_users=lambda: set(usernames),
+    )
+
+
+def _auth_update(user_id: int, username: str | None):
+    user = SimpleNamespace(id=user_id, username=username, first_name="x", last_name=None)
+    return SimpleNamespace(effective_user=user)
+
+
+def test_check_authorized_accepts_listed_user_id():
+    settings = _auth_settings(user_ids={123})
+
+    assert telegram_bot._check_authorized(_auth_update(123, None), settings) is True
+
+
+def test_check_authorized_ignores_usernames_once_ids_are_configured():
+    """A re-claimed username must not get in when IDs are the allowlist."""
+    settings = _auth_settings(user_ids={123}, usernames={"alice"})
+
+    assert telegram_bot._check_authorized(_auth_update(999, "alice"), settings) is False
+
+
+def test_check_authorized_falls_back_to_usernames_without_ids():
+    settings = _auth_settings(usernames={"alice"})
+
+    assert telegram_bot._check_authorized(_auth_update(999, "Alice"), settings) is True
+    assert telegram_bot._check_authorized(_auth_update(999, None), settings) is False
+
+
+@pytest.mark.asyncio
+async def test_status_reports_the_callers_user_id():
+    """So the user can copy it into TELEGRAM_AUTHORIZED_USER_IDS."""
+    reply = AsyncMock()
+    message = SimpleNamespace(
+        chat=SimpleNamespace(send_action=AsyncMock()), reply_text=reply
+    )
+    update = SimpleNamespace(
+        effective_user=SimpleNamespace(id=4242, username="alice", first_name="A", last_name=None),
+        message=message,
+    )
+    context = SimpleNamespace(
+        application=SimpleNamespace(
+            bot_data={"settings": _auth_settings(usernames={"alice"}), "tools": []}
+        )
+    )
+
+    await telegram_bot.cmd_status(update, context)
+
+    sent = " ".join(call.args[0] for call in reply.await_args_list)
+    assert "4242" in sent

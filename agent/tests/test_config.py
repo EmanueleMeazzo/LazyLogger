@@ -7,18 +7,30 @@ from src.config import Settings
 
 
 class TestSettings:
-    def test_validate_authorized_users_valid(self):
-        """Comma-separated string passes validation."""
-        val = Settings.validate_authorized_users("alice,bob,charlie")
-        assert val == "alice,bob,charlie"
+    BASE_ENV = {
+        "AZURE_OPENAI_ENDPOINT": "https://test.openai.azure.com/",
+        "AZURE_OPENAI_API_KEY": "test-key",
+        "TELEGRAM_BOT_TOKEN": "test-token",
+    }
 
-    def test_validate_authorized_users_single(self):
-        val = Settings.validate_authorized_users("alice")
-        assert val == "alice"
+    def test_requires_user_ids_or_usernames(self):
+        """With neither allowlist set, nobody could use the bot — fail at startup."""
+        with patch.dict(os.environ, self.BASE_ENV, clear=True):
+            with pytest.raises(ValueError, match="TELEGRAM_AUTHORIZED_USER_IDS"):
+                Settings(_env_file=None)
 
-    def test_validate_authorized_users_empty_string_raises(self):
-        with pytest.raises(ValueError, match="at least one username"):
-            Settings.validate_authorized_users("")
+    def test_user_ids_alone_are_enough(self):
+        env = {**self.BASE_ENV, "TELEGRAM_AUTHORIZED_USER_IDS": "123, 456"}
+        with patch.dict(os.environ, env, clear=True):
+            s = Settings(_env_file=None)
+            assert s.get_authorized_user_ids() == {123, 456}
+            assert s.get_authorized_users() == set()
+
+    def test_user_ids_must_be_numeric(self):
+        env = {**self.BASE_ENV, "TELEGRAM_AUTHORIZED_USER_IDS": "123,alice"}
+        with patch.dict(os.environ, env, clear=True):
+            with pytest.raises(ValueError, match="numeric"):
+                Settings(_env_file=None)
 
     def test_get_authorized_users_parses_and_normalizes(self):
         """get_authorized_users strips @, lowercases, and splits."""
@@ -65,6 +77,7 @@ class TestSettings:
             assert s.url_extraction_max_urls_per_message == 3
             assert s.attachments_folder == "Attachments"
             assert s.get_authorized_users() == {"alice"}
+            assert s.get_authorized_user_ids() == set()
 
     def test_smart_search_defaults(self):
         env = {

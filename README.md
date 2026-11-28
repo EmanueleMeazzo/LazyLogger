@@ -177,7 +177,8 @@ All configuration is via environment variables (`.env` file). See `.env.example`
 | `AZURE_OPENAI_TRANSCRIPTION_DEPLOYMENT` | No | `whisper-1` | Whisper transcription deployment name used for audio messages |
 | `AZURE_OPENAI_API_VERSION` | No | `2025-04-01-preview` | Applies to audio transcription only; chat and vision use the v1 API |
 | `TELEGRAM_BOT_TOKEN` | Yes | — | Telegram bot token from @BotFather |
-| `TELEGRAM_AUTHORIZED_USERS` | Yes | — | Comma-separated Telegram usernames (without @) |
+| `TELEGRAM_AUTHORIZED_USER_IDS` | One of these two | — | Comma-separated numeric Telegram user IDs (recommended; `/status` shows yours). When set, usernames are ignored |
+| `TELEGRAM_AUTHORIZED_USERS` | One of these two | — | Comma-separated Telegram usernames (without @). Fallback only: a username can be changed and re-claimed |
 | `LOG_LEVEL` | No | `INFO` | Logging level (`DEBUG` for verbose agent tracing) |
 | `LLM_MAX_TOKENS` | No | `4096` | LLM max output tokens |
 | `CONVERSATION_IDLE_MINUTES` | No | `30` | Idle gap after which a chat starts a new conversation session |
@@ -218,13 +219,14 @@ LazyLogger/
 
 ## Security
 
-- Only authorized Telegram usernames can interact with the bot
+- Only authorized Telegram users can interact with the bot (by numeric user ID, or by username as a fallback)
+- The agent only gets an allowlist of MCP tools: `delete_note`, `move_note` and `move_file` are withheld
 - MCP server runs as a local subprocess (no network exposure)
 - All secrets in `.env` (gitignored)
 
 ## Troubleshooting
 
-**Agent crashes with `SettingsError`**: Check your `.env` — all required variables must be set. `TELEGRAM_AUTHORIZED_USERS` should be plain usernames (e.g., `alice,bob`), not JSON.
+**Agent crashes with `SettingsError`**: Check your `.env` — all required variables must be set. `TELEGRAM_AUTHORIZED_USERS` should be plain usernames (e.g., `alice,bob`), not JSON; `TELEGRAM_AUTHORIZED_USER_IDS` must be plain numbers (e.g., `123456789`). At least one of the two must be set.
 
 **obsidian-sync unhealthy**: Run `docker compose logs obsidian-sync` — likely needs `ob login` (see step 2 above). Health is based on whether an `ob sync --continuous --path /vault` process is running (it runs as a child of the entrypoint, which supervises and restarts it), with a short startup grace period.
 

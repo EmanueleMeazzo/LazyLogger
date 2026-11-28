@@ -37,6 +37,11 @@ _ENTITY_KINDS = (
     ("project", "projects", "Projects"),
 )
 
+# A ceiling, not a target: only generated tokens are billed. Reasoning
+# deployments (gpt-6-luna) spend part of it thinking before they answer —
+# 120 tokens measured on a one-line capture — so leave room for long transcripts.
+ENRICHMENT_MAX_COMPLETION_TOKENS = 1500
+
 ENRICHMENT_SYSTEM_PROMPT = (
     "You extract structured metadata from a single personal note-taking message. "
     "Return ONLY a JSON object with exactly these keys: tags, people, projects, topics, tasks. "
@@ -337,9 +342,15 @@ async def enrich_capture(
                 },
             ],
             # These Azure deployments (gpt-5 family) reject `max_tokens`.
-            max_completion_tokens=400,
+            max_completion_tokens=ENRICHMENT_MAX_COMPLETION_TOKENS,
         )
-        raw = response.choices[0].message.content or ""
+        choice = response.choices[0]
+        raw = choice.message.content or ""
+        if not raw.strip() and getattr(choice, "finish_reason", None) == "length":
+            logger.warning(
+                "Capture enrichment hit the completion-token cap before answering",
+                max_completion_tokens=ENRICHMENT_MAX_COMPLETION_TOKENS,
+            )
         return parse_enrichment(raw)
     except Exception:
         logger.warning("Capture enrichment failed; continuing without it", exc_info=True)

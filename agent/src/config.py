@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -18,9 +18,12 @@ class Settings(BaseSettings):
     # and the deployment-scoped legacy URL. Everything else uses v1.
     azure_openai_api_version: str = "2025-04-01-preview"
 
-    # Telegram
+    # Telegram. Authorize by numeric user ID (stable) when set; usernames are a
+    # fallback only, since a username can be changed and re-claimed by someone
+    # else. When IDs are configured, usernames are ignored. /status shows your ID.
     telegram_bot_token: str
-    telegram_authorized_users: str  # comma-separated usernames
+    telegram_authorized_user_ids: str = ""  # comma-separated numeric IDs
+    telegram_authorized_users: str = ""  # comma-separated usernames (fallback)
 
     # MCP
     mcp_vault_path: str = "/vault"
@@ -74,15 +77,25 @@ class Settings(BaseSettings):
     # Health server
     health_port: int = 8080
 
-    @field_validator("telegram_authorized_users", mode="after")
+    @field_validator("telegram_authorized_user_ids", mode="after")
     @classmethod
-    def validate_authorized_users(cls, v: str) -> str:
-        users = [u.strip() for u in v.split(",") if u.strip()]
-        if not users:
-            raise ValueError(
-                "TELEGRAM_AUTHORIZED_USERS must contain at least one username"
-            )
+    def validate_authorized_user_ids(cls, v: str) -> str:
+        for part in (p.strip() for p in v.split(",")):
+            if part and not part.lstrip("-").isdigit():
+                raise ValueError(
+                    "TELEGRAM_AUTHORIZED_USER_IDS must be comma-separated numeric "
+                    f"Telegram user IDs (got {part!r})"
+                )
         return v
+
+    @model_validator(mode="after")
+    def validate_authorization(self) -> Settings:
+        if not self.get_authorized_user_ids() and not self.get_authorized_users():
+            raise ValueError(
+                "Set TELEGRAM_AUTHORIZED_USER_IDS (recommended) or "
+                "TELEGRAM_AUTHORIZED_USERS — otherwise nobody can use the bot"
+            )
+        return self
 
     @field_validator("user_timezone", mode="after")
     @classmethod
@@ -153,6 +166,14 @@ class Settings(BaseSettings):
         and no ``api-version`` query parameter is required.
         """
         return f"{self.azure_openai_endpoint.rstrip('/')}/openai/v1/"
+
+    def get_authorized_user_ids(self) -> set[int]:
+        """Parse comma-separated numeric Telegram user IDs into a set."""
+        return {
+            int(part.strip())
+            for part in self.telegram_authorized_user_ids.split(",")
+            if part.strip()
+        }
 
     def get_authorized_users(self) -> set[str]:
         """Parse comma-separated usernames into a normalized set."""

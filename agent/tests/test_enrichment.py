@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from structlog.testing import capture_logs
 
 from src import enrichment
 
@@ -109,6 +110,46 @@ async def test_enrich_capture_never_raises_on_api_error():
 
     assert result == enrichment.EnrichmentResult()
 
+
+
+@pytest.mark.asyncio
+async def test_enrich_capture_leaves_headroom_for_reasoning_tokens():
+    """Reasoning deployments bill their thinking against max_completion_tokens.
+
+    Measured on gpt-6-luna: 120 reasoning tokens for a one-line capture, so the
+    old 400 cap left little room for longer transcripts.
+    """
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="{}"), finish_reason="stop")]
+    )
+    create_mock = AsyncMock(return_value=response)
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create_mock))
+    )
+
+    await enrichment.enrich_capture(client, "gpt-5", "text", taxonomy=[])
+
+    assert create_mock.await_args.kwargs["max_completion_tokens"] >= 1500
+
+
+@pytest.mark.asyncio
+async def test_enrich_capture_warns_when_output_is_cut_off():
+    """An empty result from a truncated response must not look like 'nothing to extract'."""
+    response = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=""), finish_reason="length")]
+    )
+    client = SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=AsyncMock(return_value=response)))
+    )
+
+    with capture_logs() as logs:
+        result = await enrichment.enrich_capture(client, "gpt-5", "text", taxonomy=[])
+
+    assert result == enrichment.EnrichmentResult()
+    assert any(
+        entry["log_level"] == "warning" and "token" in entry["event"].lower()
+        for entry in logs
+    )
 
 # --- Phase 2: entity resolution + catalog ---
 
@@ -221,6 +262,6 @@ async def test_enrich_capture_passes_existing_entities_to_model():
     assert "Sara Rossi" in user_content
     assert "Atlas" in user_content
     # gpt-5 deployments reject max_tokens/temperature — pin the SDK contract.
-    assert kwargs["max_completion_tokens"] == 400
+    assert kwargs["max_completion_tokens"] == enrichment.ENRICHMENT_MAX_COMPLETION_TOKENS
     assert "max_tokens" not in kwargs
     assert "temperature" not in kwargs

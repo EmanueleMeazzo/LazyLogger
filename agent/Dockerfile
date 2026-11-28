@@ -10,8 +10,10 @@ RUN apt-get update && \
 # Install uv
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 
-# Install MCP server globally so npx doesn't re-download each time
-RUN npm install -g @mauricio.wolff/mcp-obsidian
+# Install the MCP server globally at a pinned version (keep in sync with
+# MCP_OBSIDIAN_PACKAGE in src/mcp_client.py — a test enforces it). The agent
+# launches the installed `mcp-obsidian` binary directly, never the registry.
+RUN npm install -g @mauricio.wolff/mcp-obsidian@0.8.2
 
 WORKDIR /app
 
