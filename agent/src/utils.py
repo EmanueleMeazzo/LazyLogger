@@ -154,7 +154,8 @@ def parse_frontmatter(text: str) -> dict:
         return {}
     try:
         parsed = yaml.safe_load(frontmatter)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError, OverflowError):
+        # PyYAML also raises ValueError on malformed unquoted dates.
         return {}
     return parsed if isinstance(parsed, dict) else {}
 

@@ -9,8 +9,8 @@ from src.config import Settings
 from src.smart_search import (
     _normalize_date,
     _normalize_heading,
-    _search_vault_sync,
-    _slice_section,
+    KnowledgeIndex,
+    _entries,
     _snippet,
     _tokenize,
     build_smart_search_tool,
@@ -92,10 +92,9 @@ def _search(vault, **overrides):
         section=None,
         limit=None,
         max_results=5,
-        scan_limit=5000,
     )
     params.update(overrides)
-    return _search_vault_sync(vault, **params)
+    return KnowledgeIndex(vault).search(**params)
 
 
 def _typical_vault(tmp_path):
@@ -152,16 +151,16 @@ class TestSliceSection:
     BODY = "## ✍️ Notes\n- a\n### sub\n- b\n## 🔗 Links\n- c\n"
 
     def test_slices_until_next_h2_keeping_subheadings(self):
-        sliced = _slice_section(self.BODY, "notes")
+        sliced = dict(_entries(self.BODY, daily=False))["notes"]
         assert "- a" in sliced and "### sub" in sliced and "- b" in sliced
         assert "- c" not in sliced  # stopped at the next ## Links
 
     def test_missing_section_returns_none(self):
-        assert _slice_section(self.BODY, "tasks") is None
+        assert "tasks" not in dict(_entries(self.BODY, daily=False))
 
     def test_first_of_duplicate_headings(self):
         body = "## Notes\nfirst\n## Notes\nsecond\n## Links\nx\n"
-        assert _slice_section(body, "notes").strip() == "first"
+        assert [text for section, text in _entries(body, daily=False) if section == "notes"] == ["first", "second"]
 
 
 class TestTokenizeAndSnippet:
@@ -317,11 +316,6 @@ class TestCapsAndHygiene:
         result = _search(vault, note_type="daily")
         assert _paths(result) == {"2026/06/20260606.md"}
 
-    def test_scan_limit_truncates(self, tmp_path):
-        files = {f"n{i}.md": f"---\ntype: daily\n---\nnote {i}\n" for i in range(10)}
-        result = _search(_make_vault(tmp_path, files), scan_limit=3)
-        assert result["total_matches"] == 3
-
     def test_missing_vault_returns_empty(self, tmp_path):
         result = _search(str(tmp_path / "does-not-exist"))
         assert result == {"query": "", "total_matches": 0, "hits": []}
@@ -352,7 +346,7 @@ async def test_tool_returns_json_shape(tmp_path):
     assert payload["query"] == "atlas"
     assert payload["total_matches"] >= 1
     hit = payload["hits"][0]
-    assert set(hit) == {"path", "type", "score", "section", "snippet", "tags"}
+    assert set(hit) == {"path", "type", "date", "score", "section", "snippet", "tags"}
     assert hit["path"] == "2026/06/20260606.md"
     assert isinstance(hit["score"], float)
 
@@ -363,3 +357,75 @@ async def test_tool_empty_query_is_valid(tmp_path):
     tool = build_smart_search_tool(_settings(vault))
     payload = json.loads(await tool.ainvoke({"note_type": "link"}))
     assert [h["path"] for h in payload["hits"]] == ["Links/atlas.md"]
+
+
+def test_decade_of_history_survives_rebuild(tmp_path):
+    vault = tmp_path / 'archive'
+    vault.mkdir()
+    for i in range(5010):
+        (vault / f'n{i}.md').write_text(f'Archive filler {i}')
+    for year, marker in [(2017, 'earlymarker'), (2026, 'latemarker')]:
+        (vault / f'{year}.md').write_text(
+            f'---\ntype: daily\ndate: {year}-02-17\n---\n## ✍️ Notes\n- [07:30] {marker}\n'
+        )
+    path = tmp_path / 'index.sqlite'
+    for _ in range(2):
+        index = KnowledgeIndex(vault, path)
+        assert index.refresh() == 5012
+        assert index.search(query='earlymarker')['hits'][0]['path'] == '2017.md'
+        assert index.search(query='latemarker')['hits'][0]['date'] == '2026-02-17'
+        path.unlink()
+
+
+def test_occurrence_dates_and_external_changes(tmp_path, monkeypatch):
+    vault = tmp_path / 'archive'
+    vault.mkdir()
+    index = KnowledgeIndex(vault, tmp_path / 'db.sqlite')
+    for year, reason in [(2020, 'Original research'), (2026, 'New experiment')]:
+        (vault / f'{year}.md').write_text(
+            f'---\ntype: daily\ndate: {year}-02-17\n---\n## 🔗 Links\n'
+            f'- [17:05] [[solar|Solar panels]] — {reason} — https://example.com\n'
+        )
+    old = vault / '2020.md'
+    old_bytes = old.read_bytes()
+    results = index.captures('2010', '2030', section='links', query='solar')
+    assert [r['date'] for r in results] == ['2026-02-17', '2020-02-17']
+    assert {r['reference'] for r in results} == {'solar'}
+    assert 'Original research' in results[1]['body']
+    assert results[0]['clock'] == '17:05'
+    assert old.read_bytes() == old_bytes
+    import src.smart_search as module
+    with monkeypatch.context() as context:
+        context.setattr(module, 'parse_frontmatter', lambda *_: pytest.fail('parsed unchanged note'))
+        assert index.refresh() == 2
+    old.unlink()
+    assert not index.search(query='original')['hits']
+    (vault / '2026.md').write_text('replacement')
+    assert index.search(query='replacement')['hits']
+    assert not index.search(query='solar')['hits']
+    assert index.captures('2010', '2030') == []
+
+
+def test_fts_operators_and_outside_symlinks(tmp_path):
+    vault = tmp_path / 'vault'
+    vault.mkdir()
+    other = tmp_path / 'private.md'
+    other.write_text('outside')
+    (vault / 'alias.md').symlink_to(other)
+    (vault / 'ok.md').write_text('Solar panels')
+    index = KnowledgeIndex(vault, tmp_path / 'db')
+    assert index.refresh() == 1
+    assert not index.search(query='outside')['hits']
+    assert index.search(query='solar OR " : ? * NOT')['hits']
+    with pytest.raises(ValueError):
+        KnowledgeIndex(vault, vault / 'index.sqlite')
+
+
+def test_impossible_yaml_date_does_not_block_the_rest_of_the_vault(tmp_path):
+    vault = _make_vault(tmp_path, {
+        'invalid.md': '---\ndate: 2025-02-31\n---\nimpossible',
+        'good.md': DAILY,
+    })
+    assert _search(vault, query='impossible')['hits'][0]['path'] == 'invalid.md'
+    assert _search(vault, query='roadmap')['hits'][0]['date'] == '2026-06-06'
+    assert not _search(vault, section='🎈')['hits']
