@@ -1,8 +1,10 @@
 # LazyLogger
 
-A self-hosted Telegram bot that turns whatever you throw at it into a tidy, linked Obsidian vault.
+A self-hosted Telegram bot that saves links, ideas, and meetings to a searchable Markdown archive.
 
-Send a thought, a voice note, a photo, a file or a link. LazyLogger files it into today's daily note in under a few seconds: tagged, with people and projects linked to their own notes and to-dos added to your task list. Ask it a question and an AI agent answers from your notes. Everything stays in plain Markdown in a vault that Obsidian Sync keeps on all your devices.
+Send a thought, a voice note, a photo, a file or a link. LazyLogger files it under the date you sent it: tagged, with people and projects linked to their own notes and to-dos added to your task list. Ask it a question and an AI agent answers from your notes. Notes stay in plain Markdown. The installed MCP reader works locally without an Obsidian account.
+
+**Already running LazyLogger?** The existing Compose default still includes Sync. Follow the [verified backup and standalone migration guide](ops/README.md) before switching.
 
 ## Features
 
@@ -11,10 +13,13 @@ Send a thought, a voice note, a photo, a file or a link. LazyLogger files it int
   - people and projects get hub notes with a `## Mentions` backlink for every day they come up;
   - tasks land in today's note and in a central `Tasks/Tasks.md`;
   - tags reuse your existing vocabulary.
-- **Never loses a message.** Every message is saved to a durable queue before anything else happens. Failures are retried; if the AI is unavailable for long, the raw text is still written (tagged `#unprocessed`). Restarts pick up where they left off.
+- **Durable processing.** Every capture is saved to a durable queue before anything else happens. Failures are retried; if the AI is unavailable for long, the raw text is still written (tagged `#unprocessed`). Restarts pick up where they left off.
 - **Ask your vault.** Questions go to a LangChain agent with structured search (by person, project, tag, type, date or section) and read access to your notes through MCP.
 - **Predictable writes.** Notes are written by plain Python with targeted, atomic edits. The AI decides *what* to write, never *how*. Existing content and frontmatter are never rewritten wholesale.
-- **Self-hosted.** Two Docker containers on any small VPS, using your own Azure OpenAI deployment.
+- **Private Telegram recaps.** `/brief` and `/brief week` surface recorded tasks, highlights, reading and at most one related older link. No extra model calls.
+- **Research exports.** `/research solar since:2022-01-01` returns a Markdown selection for review or manual import to NotebookLM. No Google integration is required to capture or search.
+- **Optional [Google Drive publication](ops/README.md#readable-google-drive-and-nightly-zips).** A private, one-way copy of captured files, five rolling Google Docs for Gemini or NotebookLM, and nightly ZIPs that open without a password. Capture and search work even if Google is offline.
+- **Self-hosted.** One Docker container, plus an optional Obsidian Sync service. Uses your own Azure OpenAI deployments.
 
 ## What lands in your vault
 
@@ -69,7 +74,7 @@ Plus `Entities/People/Sara.md` and `Entities/Projects/Project Atlas.md` (with a 
                         └─────────────────────────────────────────┴───────────────────────────────┘
 ```
 
-**Two Docker services:**
+**Docker services** (omit the Sync row in standalone mode):
 - **obsidian-sync** runs [`obsidian-headless`](https://www.npmjs.com/package/obsidian-headless) to keep the vault in a Docker volume continuously synced with Obsidian Sync.
 - **agent** is the Python app:
   - the Telegram bot, using long polling;
@@ -87,14 +92,23 @@ Plus `Entities/People/Sara.md` and `Entities/Projects/Project Atlas.md` (with a 
 | Link | Fetched with Crawl4AI and summarized by a call **without tools** (page text is untrusted). One link note per URL; re-sharing updates it | 1 per URL |
 | Photo | Stored under `Attachments/YYYY/MM/`, then described and tagged in a single multimodal call | 1 |
 | Document | Stored under `Attachments/YYYY/MM/` and linked | 0 |
-| Voice / audio | Transcribed with Whisper, then handled as text | +1 |
+| Short voice / audio | Transcribed with Whisper, then handled as text | +1 |
+| Meeting | Store the transcript under `Meetings/YYYY/MM/`, then produce minutes and a link from the daily note. No agent or URL routing. | Transcription + up to 1 summary |
 
 When a message is stored, the bot reacts ✍ and replies with what it saved. Failed messages are retried after 10 s, 1 min and 5 min. Model output that can't be used falls back to storing your words verbatim.
+
+### Meetings and research
+
+Caption an audio upload `#meeting Project Atlas` or `#riunione Progetto Atlas` to force meeting mode. Voice/audio messages with at least five minutes of reported duration use it automatically. Audio sent as a document may lack a duration: include a caption. Telegram's hosted bot API can download up to 20 MB. For larger recordings send compressed or split audio, labeling each part. Meeting mode archives the full returned transcript, **not** the audio. Minutes distinguish stated decisions, action items and unresolved questions. They don't silently assign another speaker's task to you. Get permission before recording and sending audio through Telegram and Azure.
+
+Use `/brief` or `/brief week` in your private bot chat. To automate, set `BRIEFING_USER_ID` to your authorized numeric ID after reviewing a preview. Weekday and Saturday recaps cover today; Sunday's covers the past seven days. The optional schedule checks about every five minutes, skips empty periods and saves delivery state in `/data`.
+
+`/research` selects matching dated **Links** entries only, including your own comments and URLs. It returns at most 50 matching entries and 80,000 characters, indicating omissions. It's a selection of saved digests, **not full webpages**, and it doesn't send anything to Google. Review the Markdown, then upload or paste it into NotebookLM if desired. The archive remains searchable even when the notebook is full.
 
 ## Prerequisites
 
 - Docker + Docker Compose (or Podman)
-- An [Obsidian Sync](https://obsidian.md/sync) subscription
+- Only for synced mode: an [Obsidian Sync](https://obsidian.md/sync) subscription
 - An Azure OpenAI resource with:
   - a chat deployment that supports the Responses API, tool calling, structured JSON output and image input;
   - a Whisper deployment for voice notes.
@@ -122,7 +136,11 @@ Edit `.env` with your credentials (see [Configuration](#configuration) below).
 
 > For a detailed walkthrough, see the [Telegram Bot API docs](https://core.telegram.org/bots/tutorial).
 
-### 3. First-time Obsidian Sync setup
+### 3. Choose a storage mode
+
+**Standalone (new install):** uncomment `COMPOSE_FILE=compose.standalone.yml` in `.env`. Confirm `docker compose config --services` lists only `agent`, then skip to step 4. Existing installations: follow [the migration guide](ops/README.md) instead.
+
+**With Obsidian Sync (existing default):** leave `COMPOSE_FILE` unset and complete this one-time setup.
 
 The obsidian-sync container needs a one-time interactive login to authenticate with Obsidian's servers. The credentials are persisted in a Docker volume (`obsidian-config`) so you only do this once.
 
@@ -153,9 +171,9 @@ docker compose up -d --build
 ### 5. Verify
 
 ```bash
-docker compose ps                     # both services Up (healthy)
+docker compose ps                     # agent healthy; Sync healthy if enabled
 docker compose logs -f agent          # "Tools loaded", "Capture queue ready", "is running"
-docker compose logs -f obsidian-sync  # reaches "Fully synced"
+docker compose logs -f obsidian-sync  # synced mode only: reaches "Fully synced"
 ```
 
 Then send `/start` to your bot, followed by something to remember, e.g. "Bought a new espresso grinder". It should react 👀, then ✍, and reply with what it saved.
@@ -191,6 +209,8 @@ docker compose up -d obsidian-sync
 | `/start` | Welcome message |
 | `/today` | Show or create today's daily note |
 | `/search <query>` | Search the vault (structured filters are used when the query implies them) |
+| `/brief [week]` | Private recap for today or the last seven days |
+| `/research <topic> [since:YYYY-MM-DD]` | Private, reviewable Markdown export of matching links |
 | `/read <path>` | Read a specific note |
 | `/status` | Loaded tools, capture-queue counts and your Telegram user ID |
 | `/help` | List commands |
@@ -247,7 +267,10 @@ All configuration is via environment variables in `.env`; `.env.example` lists e
 | `URL_ALLOWED_DOMAINS` / `URL_BLOCKED_DOMAINS` | empty | Optional comma-separated domain allowlist / blocklist |
 | `LINK_NOTES_FOLDER` | `Links` | Where link notes are written (`Links/YYYY/MM/`) |
 | `ATTACHMENTS_FOLDER` | `Attachments` | Where photos and files are stored (`Attachments/YYYY/MM/`) |
-| `SMART_SEARCH_MAX_RESULTS` / `SMART_SEARCH_SCAN_LIMIT` | `5` / `5000` | Hits returned per structured search, and the max notes scanned |
+| `SMART_SEARCH_MAX_RESULTS` | `5` | Hits returned per search. The former `SMART_SEARCH_SCAN_LIMIT` no longer truncates the archive. |
+| `MEETING_MIN_SECONDS` | `300` | Minimum reported duration to automatically use meeting mode (`0` for caption-only) |
+| `BRIEFING_USER_ID` | `0` | Opt in with one positive ID in `TELEGRAM_AUTHORIZED_USER_IDS` |
+| `BRIEFING_TIME` | `19:00` | Time to start checking for a recap, in `USER_TIMEZONE` |
 
 **Storage** (normally left as set in `docker-compose.yml`)
 
@@ -257,7 +280,7 @@ All configuration is via environment variables in `.env`; `.env.example` lists e
 | `CHECKPOINTER_DB_PATH` | `/data/checkpoints.sqlite` | Agent conversation history |
 | `OBSIDIAN_AUTH_TOKEN` | empty | Optional Obsidian auth token passed to `obsidian-sync` (from `ob login`) |
 
-Both databases live on the `agent-data` volume, deliberately outside the synced vault.
+Bot state lives on `agent-data`, deliberately outside the archive. A separate SQLite FTS5 cache (`knowledge.sqlite` next to the queue) indexes all non-hidden Markdown at startup and reconciles changes before queries. It is rebuildable from files and isn't needed for captures. See [backups and recovery](ops/README.md).
 
 ## Development
 
@@ -265,7 +288,7 @@ The agent uses [uv](https://docs.astral.sh/uv/) and Python 3.13.
 
 ```bash
 cd agent
-uv sync                     # install dependencies
+uv sync --python 3.13       # install locked dependencies
 uv run pytest               # run the test suite
 uv run python -m src.main   # run the bot locally (needs a .env; stop the deployed bot first,
                             # Telegram allows only one poller per token)
