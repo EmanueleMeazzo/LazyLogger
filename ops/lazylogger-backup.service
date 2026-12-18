@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up LazyLogger archive and bot state
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/LazyLogger
+EnvironmentFile=/etc/lazylogger/backup.env
+ExecStart=/usr/bin/python3 ops/archive.py backup
+UMask=0077

@@ -20,32 +20,12 @@ services:
       start_period: 30s
 
   agent:
-    build: ./agent
-    container_name: lazylogger-agent
-    restart: unless-stopped
-    volumes:
-      - vault-data:/vault
-      # Bot state (conversation checkpointer + capture queue DBs) — kept OFF the
-      # synced vault so SQLite/WAL files never ship to Obsidian cloud or get indexed.
-      - agent-data:/data
-    env_file:
-      - .env
-    environment:
-      - MCP_VAULT_PATH=/vault
-      - SYSTEM_PROMPT_PATH=/app/system_prompt.md
-      - CHECKPOINTER_DB_PATH=/data/checkpoints.sqlite
-      - CAPTURE_QUEUE_DB_PATH=/data/captures.sqlite
-    # Lets the capture worker finish the message in hand (it waits up to 20s);
-    # anything unfinished stays queued and resumes on the next start.
-    stop_grace_period: 30s
+    extends:
+      file: compose.standalone.yml
+      service: agent
     depends_on:
       obsidian-sync:
         condition: service_healthy
-    healthcheck:
-      test: ["CMD-SHELL", "uv run python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8080/health')\""]
-      interval: 30s
-      timeout: 10s
-      retries: 3
 
 volumes:
   vault-data:
