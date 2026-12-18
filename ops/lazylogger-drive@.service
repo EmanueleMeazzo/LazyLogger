@@ -1,0 +1,11 @@
+[Unit]
+Description=LazyLogger Drive %i
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/lazylogger-v2/drive/ops/drive.py %i
+UMask=0077
+PrivateTmp=yes
+TimeoutStartSec=3h

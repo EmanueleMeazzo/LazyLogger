@@ -1,0 +1,10 @@
+[Unit]
+Description=Publish updated LazyLogger files to Google Drive
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=2min
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target
