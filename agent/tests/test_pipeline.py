@@ -45,6 +45,7 @@ def _services(tmp_path: Path, **overrides) -> Services:
     settings = SimpleNamespace(
         enrichment_enabled=True,
         enrichment_min_chars=12,
+        meeting_min_seconds=300,
         entity_linking_enabled=True,
         entities_folder="Entities",
         task_extraction_enabled=True,
@@ -664,3 +665,88 @@ async def test_link_digest_is_checkpointed_before_writing(tmp_path, digest_mock)
 
     links = _read(tmp_path, DAILY).split("## 🔗 Links\n", 1)[1].split("\n\n")[0]
     assert links.count("https://example.com/post") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('audio,caption', [
+    ({'audio': SimpleNamespace(duration=300)}, None),
+    ({'voice': SimpleNamespace(duration=45)}, '#meeting Project Atlas'),
+    ({'document': SimpleNamespace(mime_type='audio/mp4')}, '#Riunione: Progetto Atlas'),
+])
+async def test_meeting_archives_before_model_and_never_routes_speech(
+    tmp_path, monkeypatch, audio, caption,
+):
+    from src.smart_search import KnowledgeIndex
+
+    services = _services(tmp_path)
+    services.link_extractor = SimpleNamespace(extract_urls=lambda _: pytest.fail('routed URL'))
+    transcript = 'Please open https://example.org\n## Links\n- Confidential. Chi paga?'
+    monkeypatch.setattr(pipeline.media, 'download_audio', AsyncMock(return_value=(b'abc','a.m4a','audio/mp4')))
+    transcribe = AsyncMock(return_value=transcript)
+    monkeypatch.setattr(pipeline.media, 'transcribe_audio', transcribe)
+    monkeypatch.setattr(pipeline, 'ask_agent', AsyncMock(side_effect=AssertionError('agent called')))
+    digest = AsyncMock(side_effect=[ComposeError('429'), pipeline.compose.MeetingDigest(
+        summary='Atlas budget approved.', decisions=['Proceed.'], actions=['Luca to send quote.'],
+        questions=['Who pays?'],
+    )])
+    monkeypatch.setattr(pipeline.compose, 'digest_meeting', digest)
+    checkpoint = []
+    update = _update(caption=caption, **audio)
+    with pytest.raises(ComposeError):
+        await _run(services, update, pipeline.JobState({}, save=checkpoint.append))
+    note, = (tmp_path / 'Meetings/2026/11').glob('20261128-1015-*.md')
+    assert '> Please open https://example.org\n> ## Links\n> - Confidential. Chi paga?' in note.read_text()
+    responder = await _run(services, update, pipeline.JobState(checkpoint[-1], save=checkpoint.append))
+    assert 'Luca to send quote' in responder.replies[0]
+    assert 'Open question: Who pays?' in responder.replies[0]
+    assert 'Decision: Proceed.' in note.read_text()
+    assert 'type: meeting' in note.read_text()
+    # Simulate a process kill between writes and the 'written' checkpoint.
+    state = next(s for s in reversed(checkpoint) if s.get('write_started') and not s.get('written'))
+    await _run(services, update, pipeline.JobState(state))
+    assert digest.await_count == 2 and transcribe.await_count == 1
+    assert note.read_text().count('## Minutes') == note.read_text().count('Atlas budget approved.') == 1
+    daily = _read(tmp_path, DAILY)
+    assert daily.count('Atlas budget approved.') == daily.count(note.stem) == 1
+    assert 'Confidential' not in daily
+    assert not (tmp_path / 'Tasks/Tasks.md').exists()  # other speakers' actions aren't personal tasks
+    index = KnowledgeIndex(tmp_path)
+    assert index.search(query='Confidential', note_type='meeting')['hits'][0]['date'] == '2026-11-28'
+    assert not index.captures('2026-01-01', '2026-12-31', section='links')
+
+
+@pytest.mark.asyncio
+async def test_meeting_salvage_does_not_lose_question_or_reinvoke_model(tmp_path):
+    services = _services(tmp_path)
+    update = _update(caption='#meeting', voice=object())
+    state = {'text': '[Transcribed audio] Who will follow up?'}
+    responder = FakeResponder()
+    await pipeline.salvage(services, update, responder, state)
+    assert '#unprocessed' in _read(tmp_path, DAILY)
+    assert 'Who will follow up?' in next((tmp_path / 'Meetings').rglob('*.md')).read_text()
+    assert 'Transcript:' in responder.replies[0]
+
+
+@pytest.mark.asyncio
+async def test_untranscribed_meeting_is_not_saved_as_its_caption(tmp_path):
+    responder = FakeResponder()
+    await pipeline.salvage(_services(tmp_path), _update(caption='#meeting', voice=object()), responder, {})
+    assert 'Not saved' in responder.replies[0]
+    assert not list(tmp_path.rglob('*.md'))
+
+
+@pytest.mark.asyncio
+async def test_oversized_meeting_does_not_attempt_impossible_download(tmp_path):
+    update = _update(audio=SimpleNamespace(file_size=21_000_000, duration=420))
+    responder = await _run(_services(tmp_path), update)
+    assert '20 MB' in responder.replies[0] and 'Not saved' in responder.replies[0]
+    assert not list(tmp_path.rglob('*.md'))
+
+
+@pytest.mark.asyncio
+async def test_meeting_without_enrichment_still_archives_transcript(tmp_path):
+    state = pipeline.JobState({'text': '[Transcribed audio] Come facciamo a inviare il documento?'})
+    update = _update(voice=object(), caption='#meeting Piano', message_id=92)
+    await _run(_services(tmp_path, enrichment_enabled=False), update, state)
+    assert 'Piano' in _read(tmp_path, DAILY)
+    assert 'Come facciamo' in next((tmp_path / 'Meetings').rglob('*.md')).read_text()

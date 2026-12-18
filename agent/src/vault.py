@@ -12,6 +12,7 @@ tested without a vault.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from typing import TYPE_CHECKING
 
 import yaml
 
-from .utils import daily_note_path_for, daily_note_stem_for, local_isoformat
+from .utils import daily_note_path_for, daily_note_stem_for, local_isoformat, to_local
 
 if TYPE_CHECKING:
     from .enrichment import ResolvedEntity
@@ -372,6 +373,35 @@ class Vault:
             moc = f"# Tasks\n\n{SECTION_OPEN}\n"
         if not has_open_task(moc, task):
             self.write(moc_path, append_to_section(moc, SECTION_OPEN, [f"- [ ] {task} — [[{stem}]]"]))
+
+    def ensure_meeting_transcript(
+        self, dt: datetime, chat_id: int, message_id: int, transcript: str, title: str = ""
+    ) -> str:
+        """Archive the full transcript before the optional minutes call.
+
+        Use the Telegram identity, not a generated title or wall-clock time. A
+        replay must leave existing minutes and any later human edits untouched.
+        """
+        local = to_local(dt)
+        key = hashlib.sha256(f"{chat_id}:{message_id}".encode()).hexdigest()[:16]
+        rel = f"Meetings/{local:%Y/%m/%Y%m%d-%H%M}-meeting-{key}.md"
+        if self.read(rel) is None:
+            fields = {
+                "type": "meeting",
+                "created": local_isoformat(dt),
+                "date": local.date(),
+                "source": "telegram",
+                "tags": ["meeting"],
+            }
+            heading = title or f"Meeting — {local:%Y-%m-%d %H:%M}"
+            # Quote each line so a spoken heading cannot become a real section.
+            quoted = "\n".join(f"> {line}" for line in transcript.splitlines())
+            self.write(
+                rel,
+                render_frontmatter(fields)
+                + f"\n# {heading}\n\n## Minutes\n\n## Transcript\n{quoted}\n",
+            )
+        return rel
 
     def save_link_note(
         self,

@@ -17,7 +17,7 @@ import asyncio
 import json
 import re
 from dataclasses import asdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Callable, Protocol
 
 import structlog
@@ -40,6 +40,8 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger()
 
+TELEGRAM_AUDIO_MAX_BYTES = 20 * 1024 * 1024
+_MEETING_PREFIX = re.compile(r"^#(?:meeting|riunione)(?:[\s:]+|$)", re.IGNORECASE)
 TRANSCRIBED_AUDIO_PREFIX = "[Transcribed audio] "
 # Explicit "this is a question/command, not a memory" overrides for routing.
 QUERY_OVERRIDE_PREFIXES = ("ask:", "q:", "search:", "find:")
@@ -538,6 +540,81 @@ async def _message_text(services: Services, update, state: JobState) -> str | No
     return text
 
 
+def _audio_source(message: Message):
+    if message.voice or message.audio:
+        return message.voice or message.audio
+    if message.document and (message.document.mime_type or "").startswith(media.SUPPORTED_AUDIO_MIME_PREFIX):
+        return message.document
+    return None
+
+
+def _is_meeting(services: Services, message: Message) -> bool:
+    source = _audio_source(message)
+    if not source:
+        return False
+    if _MEETING_PREFIX.match((message.caption or "").strip()):
+        return True
+    seconds = getattr(source, "duration", 0) or 0
+    if isinstance(seconds, timedelta):
+        seconds = seconds.total_seconds()
+    threshold = services.settings.meeting_min_seconds
+    return threshold > 0 and seconds >= threshold
+
+
+async def _capture_meeting(
+    services: Services,
+    message: Message,
+    text: str,
+    responder: Responder,
+    state: JobState,
+    *,
+    salvage_only: bool = False,
+) -> None:
+    """Never execute a meeting's words as an agent request or a URL share."""
+    vault, settings = services.vault, services.settings
+    transcript = strip_transcribed_prefix(text)
+    title = one_line(_MEETING_PREFIX.sub("", (message.caption or "").strip()))
+    rel = await asyncio.to_thread(
+        vault.ensure_meeting_transcript, message.date, message.chat_id, message.message_id,
+        transcript, title,
+    )
+    if "minutes" not in state.data and not salvage_only:
+        digest = None
+        if settings.enrichment_enabled and len(transcript) >= settings.enrichment_min_chars:
+            digest = await compose.digest_meeting(
+                services.openai_client,
+                settings.azure_openai_deployment,
+                transcript,
+                reasoning_effort=settings.compose_reasoning_effort,
+            )
+        # None is also a completed call; don't generate different minutes after a retry.
+        await state.put("minutes", asdict(digest) if digest else None)
+
+    saved = state.get("minutes")
+    minutes = compose.MeetingDigest(**saved) if saved else None
+    summary = minutes.summary if minutes else title or "Transcript saved"
+    if salvage_only and not minutes:
+        summary += " #unprocessed"
+    lines = []
+    if minutes:
+        for label, items in (("Decision", minutes.decisions), ("Action", minutes.actions),
+                             ("Open question", minutes.questions)):
+            lines.extend(f"- {label}: {item}" for item in items)
+
+    def write(dedupe: bool) -> None:
+        if minutes:
+            vault.append(rel, "## Minutes", [summary, *lines])
+        daily = vault.ensure_daily_note(message.date)
+        ref = f"[[{rel.removesuffix('.md')}|Meeting]]"
+        bullet = f"- [{format_local_time(message.date)}] 🎙 {ref} — {summary}"
+        vault.append(daily, SECTION_NOTES, [bullet], dedupe=dedupe)
+        vault.merge_frontmatter(daily, "tags", ["meeting"])
+
+    await _write_once(state, write)
+    await responder.react("✍")
+    await responder.reply("\n".join([f"🎙 Meeting: {summary}", *lines, f"Transcript: {rel}"]))
+
+
 async def handle_update(services: Services, update, responder: Responder, state: JobState) -> None:
     """Route one message through the pipeline. Raises → the job is retried."""
     photo = await media.download_photo(update)
@@ -550,10 +627,22 @@ async def handle_update(services: Services, update, responder: Responder, state:
         await _capture_document(services, document, responder, state)
         return
 
+    source = _audio_source(update.message)
+    if not state.get("text") and (getattr(source, "file_size", None) or 0) > TELEGRAM_AUDIO_MAX_BYTES:
+        await responder.react("🤷")
+        await responder.reply(
+            "Not saved: Telegram bots cannot download recordings over 20 MB. "
+            "Please compress it or send smaller parts, each captioned #meeting."
+        )
+        return
+
     text = await _message_text(services, update, state)
     if not text:
         return
     captured_at = update.message.date
+    if _is_meeting(services, update.message):
+        await _capture_meeting(services, update.message, text, responder, state)
+        return
 
     extractor = services.link_extractor
     if services.settings.url_extraction_enabled and extractor:
@@ -577,6 +666,15 @@ async def salvage(services: Services, update, responder: Responder, state: dict)
         # The vault work finished; only the confirmation kept failing.
         await responder.react("✍")
         await responder.reply("Saved — sorry for the delay, I couldn't confirm it earlier.")
+        return
+    if _is_meeting(services, message):
+        if state.get("text"):
+            await _capture_meeting(
+                services, message, state["text"], responder, JobState(state), salvage_only=True
+            )
+        else:
+            await responder.react("🤷")
+            await responder.reply("I couldn't transcribe this meeting. Not saved; please resend the audio.")
         return
     saved: list[str] = []
 

@@ -209,3 +209,14 @@ async def test_digest_link_raises_when_the_api_is_unavailable():
         await compose.digest_link(
             client, "d", title="t", url="u", text="x", comment="", taxonomy=[], reasoning_effort=""
         )
+
+
+@pytest.mark.asyncio
+async def test_meeting_digest_has_no_tools_and_cleans_model_wikilinks():
+    client, create = _client({'summary': 'Budget [[Atlas]].', 'decisions': ['Go\nahead'],
+                              'actions': ['Ask [[Luca]]', 'ask Luca'], 'questions': []})
+    digest = await compose.digest_meeting(client, 'dep', 'Transcript…', reasoning_effort='low')
+    kwargs = create.await_args.kwargs
+    assert kwargs['response_format']['json_schema']['strict']
+    assert 'tools' not in kwargs and 'temperature' not in kwargs
+    assert digest == compose.MeetingDigest('Budget Atlas.', ['Go ahead'], ['Ask Luca'], [])

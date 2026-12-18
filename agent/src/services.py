@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from .config import Settings
     from .enrichment import EntityCatalog, TaxonomyCache
     from .link_extractor import LinkExtractor
+    from .smart_search import KnowledgeIndex
     from .vault import Vault
 
 
@@ -64,6 +65,7 @@ class Services:
     taxonomy_cache: TaxonomyCache | None = None
     entity_catalog: EntityCatalog | None = None
     worker: CaptureWorker | None = None
+    knowledge: KnowledgeIndex | None = None
     # One agent run at a time: the worker (questions) and /commands can both
     # reach the agent, and two concurrent runs on one conversation thread can
     # interleave checkpoints and orphan a tool call (the API then 400s).

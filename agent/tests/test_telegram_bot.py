@@ -203,3 +203,31 @@ async def test_handle_message_rejects_unauthorized_users_before_queueing():
     await telegram_bot.handle_message(update, _context(queue, usernames=("bob",)))
 
     assert queue.enqueued == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('handler', [telegram_bot.cmd_brief, telegram_bot.cmd_research])
+async def test_archive_commands_require_private_authorized_chat(handler):
+    update = _message_update()
+    await handler(update, _context())
+    assert 'private chat' in update.message.reply_text.await_args.args[0]
+    update.message.chat_id = update.effective_user.id
+    await handler(update, _context(usernames=('not-alice',)))
+    assert 'not available' in update.message.reply_text.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_research_sends_document_only_in_private_chat(monkeypatch):
+    from datetime import datetime, timezone
+
+    monkeypatch.setattr(telegram_bot, 'research', lambda *_: ('# Solar', 'Preview only'))
+    update, ctx = _message_update(), _context()
+    ctx.application.bot_data['services'].knowledge = object()
+    ctx.args = ['solar']
+    update.message.date = datetime.now(timezone.utc)
+    update.message.chat_id = update.effective_user.id
+    update.message.reply_document = AsyncMock()
+    await telegram_bot.cmd_research(update, ctx)
+    update.message.reply_document.assert_awaited_once_with(
+        document=b'# Solar', filename='LazyLogger-Research.md', caption='Preview only'
+    )

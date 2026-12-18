@@ -21,6 +21,7 @@ from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 from openai import AsyncAzureOpenAI, AsyncOpenAI
 
 from .agent import build_agent, load_system_prompt
+from .briefings import run_briefings
 from .capture_queue import CaptureQueue, CaptureWorker
 from .config import Settings
 from .enrichment import EntityCatalog, TaxonomyCache
@@ -28,7 +29,7 @@ from .link_extractor import LinkExtractor
 from .mcp_client import MCP_SERVER_NAME, create_mcp_client, filter_tools, watch_session
 from .pipeline import give_up, process_job
 from .services import Services, SessionTracker
-from .smart_search import build_smart_search_tool
+from .smart_search import KnowledgeIndex, build_smart_search_tool
 from .telegram_bot import build_application
 from .vault import Vault
 
@@ -72,6 +73,15 @@ async def start_health_server(port: int) -> web.AppRunner:
     return runner
 
 
+async def warm_index(knowledge: KnowledgeIndex) -> None:
+    # A cold rebuild must not delay polling or prevent captures if the cache fails.
+    try:
+        count = await asyncio.to_thread(knowledge.refresh)
+        logger.info("Archive search ready", notes=count)
+    except Exception:
+        logger.exception("Could not index archive; will retry on next search")
+
+
 async def async_main() -> None:
     settings = Settings()
     # utils.* resolve the timezone from os.environ, but pydantic-settings does not
@@ -104,7 +114,10 @@ async def async_main() -> None:
     tools = filter_tools(await load_mcp_tools(mcp_session))
     # Local structured-retrieval tool, alongside the MCP tools. build_agent's
     # loop sets handle_tool_error=True on it too (it's a StructuredTool).
-    tools.append(build_smart_search_tool(settings))
+    knowledge = KnowledgeIndex(
+        settings.mcp_vault_path, Path(settings.capture_queue_db_path).with_name("knowledge.sqlite")
+    )
+    tools.append(build_smart_search_tool(settings, knowledge))
     logger.info("Tools loaded", tool_count=len(tools), tools=[t.name for t in tools])
 
     # Persistent conversation memory: a SQLite-backed checkpointer that survives
@@ -156,6 +169,7 @@ async def async_main() -> None:
         ),
         vault=Vault(settings.mcp_vault_path),
         queue=queue,
+        knowledge=knowledge,
         sessions=SessionTracker(settings.conversation_idle_minutes),
         link_extractor=LinkExtractor(settings),
         taxonomy_cache=TaxonomyCache(
@@ -201,6 +215,10 @@ async def async_main() -> None:
     mcp_failed = False
     # The capture worker drains the queue (including anything recovered above).
     worker_task = asyncio.create_task(services.worker.run(stop))
+    indexing = asyncio.create_task(warm_index(knowledge))
+    digest = None
+    if settings.briefing_user_id:
+        digest = asyncio.create_task(run_briefings(services, bot, stop))
 
     try:
         await stop.wait()
@@ -221,6 +239,11 @@ async def async_main() -> None:
             worker_task.cancel()
             with suppress(asyncio.CancelledError):
                 await worker_task
+        if digest:
+            digest.cancel()
+            with suppress(asyncio.CancelledError):
+                await digest
+        await indexing
         await telegram_app.stop()
         await telegram_app.shutdown()
         await health_runner.cleanup()

@@ -23,8 +23,9 @@ from telegram.ext import (
     filters,
 )
 
+from .briefings import briefing, research
 from .pipeline import ask_agent
-from .utils import split_message, today_daily_note_path
+from .utils import split_message, to_local, today_daily_note_path
 
 if TYPE_CHECKING:
     from .config import Settings
@@ -115,12 +116,15 @@ async def _invoke_and_reply(
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await _reply_with_typing(
         update,
-        "Hi! I'm your Obsidian vault assistant.\n\n"
+        "Hi! I'm LazyLogger, your personal archive assistant.\n\n"
         "Send me any message and I'll help you take notes, "
         "search your vault, or organize your thoughts.\n\n"
+        "Recordings of longer meetings and audio captioned #meeting get full transcripts.\n\n"
         "Commands:\n"
         "/today - Show or create today's daily note\n"
-        "/search <query> - Search the vault\n"
+        "/search <query> - Search the archive\n"
+        "/brief [week] - Review today or the past seven days\n"
+        "/research <topic> [since:YYYY-MM-DD] - Export matching links\n"
         "/read <path> - Read a specific note\n"
         "/status - Check agent health\n"
         "/help - Show this message"
@@ -133,10 +137,13 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         update,
         "Available commands:\n"
         "/today - Show or create today's daily note\n"
-        "/search <query> - Search the vault\n"
+        "/search <query> - Search the archive\n"
+        "/brief [week] - Review today or the past seven days\n"
+        "/research <topic> [since:YYYY-MM-DD] - Export matching links\n"
         "/read <path> - Read a specific note\n"
         "/status - Check agent health\n"
         "/help - Show this message\n\n"
+        "For meeting minutes, caption an audio file #meeting or #riunione.\n\n"
         "Or just send a natural language message:\n"
         '- "Add to today\'s notes: meeting with Silvia"\n'
         '- "What did I write about SOFIA last week?"\n'
@@ -170,6 +177,49 @@ async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         f"Find notes matching: {query}. Use structured filters "
         "(person/project/tag/type/date/section) when the query implies them.",
     )
+
+
+@_require_auth
+async def cmd_brief(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message.chat_id != update.effective_user.id:
+        await update.message.reply_text("Use /brief in a private chat.")
+        return
+    if context.args and context.args != ["week"]:
+        await update.message.reply_text("Usage: /brief or /brief week")
+        return
+    try:
+        text = await asyncio.to_thread(
+            briefing, _services(context).knowledge, to_local(update.message.date).date(),
+            week=bool(context.args),
+        )
+    except Exception:
+        logger.exception("Could not prepare briefing")
+        text = TROUBLE_REPLY
+    await update.message.reply_text(text or "No captures in this period.", disable_web_page_preview=True)
+
+
+@_require_auth
+async def cmd_research(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if update.message.chat_id != update.effective_user.id:
+        await update.message.reply_text("Use /research in a private chat.")
+        return
+    try:
+        document, caption = await asyncio.to_thread(
+            research, _services(context).knowledge, context.args or [], to_local(update.message.date).date()
+        )
+    except ValueError:
+        await update.message.reply_text("Usage: /research <topic> [since:YYYY-MM-DD]")
+        return
+    except Exception:
+        logger.exception("Could not prepare research selection")
+        await update.message.reply_text(TROUBLE_REPLY)
+        return
+    if document:
+        await update.message.reply_document(
+            document=document.encode(), filename="LazyLogger-Research.md", caption=caption
+        )
+    else:
+        await update.message.reply_text(caption)
 
 
 @_require_auth
@@ -246,6 +296,8 @@ def build_application(settings: Settings) -> Application:
     app.add_handler(CommandHandler("search", cmd_search))
     app.add_handler(CommandHandler("read", cmd_read))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("brief", cmd_brief))
+    app.add_handler(CommandHandler("research", cmd_research))
 
     # Natural language, audio, photos, and non-audio file attachments
     message_filter = (

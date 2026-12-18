@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings
 
 
@@ -24,6 +25,14 @@ class Settings(BaseSettings):
     telegram_bot_token: str
     telegram_authorized_user_ids: str = ""  # comma-separated numeric IDs
     telegram_authorized_users: str = ""  # comma-separated usernames (fallback)
+
+    # Optional evening Telegram recap, private chat with one authorized user only.
+    briefing_user_id: int = 0
+    briefing_time: str = "19:00"
+
+    # When Telegram supplies a duration, long recordings are meetings. A
+    # caption starting with #meeting or #riunione always forces that mode.
+    meeting_min_seconds: int = Field(default=300, ge=0)
 
     # MCP
     mcp_vault_path: str = "/vault"
@@ -65,6 +74,7 @@ class Settings(BaseSettings):
 
     # Smart vault search (structured retrieval tool)
     smart_search_max_results: int = 5
+    # Accepted for old .env files only. The SQLite index has no scan cap.
     smart_search_scan_limit: int = 5000
 
     # URL extraction
@@ -108,6 +118,20 @@ class Settings(BaseSettings):
                 "Set TELEGRAM_AUTHORIZED_USER_IDS (recommended) or "
                 "TELEGRAM_AUTHORIZED_USERS — otherwise nobody can use the bot"
             )
+        return self
+
+    @field_validator("briefing_time")
+    @classmethod
+    def validate_briefing_time(cls, value: str) -> str:
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+            raise ValueError("BRIEFING_TIME must be HH:MM in local time")
+        return value
+
+    @model_validator(mode="after")
+    def validate_briefing_user(self) -> Settings:
+        uid = self.briefing_user_id
+        if uid and (uid < 0 or uid not in self.get_authorized_user_ids()):
+            raise ValueError("BRIEFING_USER_ID must be an authorized, positive numeric user ID")
         return self
 
     @field_validator("user_timezone", mode="after")
